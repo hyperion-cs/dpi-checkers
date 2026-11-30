@@ -1,7 +1,7 @@
 package main
 
 import (
-	"errors"
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -11,12 +11,11 @@ import (
 
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/checkers/fullcheck"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/config"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetlookup"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetutil"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/internal/version"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/tui"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/webui"
-
-	tea "charm.land/bubbletea/v2"
 )
 
 func main() {
@@ -25,24 +24,14 @@ func main() {
 	forceInetlookupUpd := flag.Bool("force-inetlookup-update", false, "force run the inetlookup update mechanism")
 	forceUpd := flag.Bool("force-update", false, "force run the dpi-ch update mechanism")
 	all := flag.Bool("all", false, "run all checks immediately (result to file)")
-	var importAll string
-	flag.Func("import-all", "view an ALL report from a JSON/YAML `file`", func(path string) error {
-		if path == "" {
-			return errors.New("report path must not be empty")
-		}
-		importAll = path
-		return nil
-	})
-
-	var cfgPath string
-	flag.Func("cfg", "path to a YAML config `file` (default: platform config.yaml)", func(path string) error {
-		if path == "" {
-			return errors.New("config path must not be empty")
-		}
-		cfgPath = path
-		return nil
-	})
+	var importAll, cfgPath string
+	nonEmptyFlag("import-all", "report", "view an ALL report from a JSON/YAML `file`", &importAll)
+	nonEmptyFlag("cfg", "config", "path to a YAML config `file` (default: platform config.yaml)", &cfgPath)
 	flag.Parse()
+
+	if *ui != "t" && *ui != "web" {
+		log.Fatalf("unknown --ui value: %s", *ui)
+	}
 
 	var tuiOpt tui.TuiOpt
 	if importAll != "" {
@@ -58,10 +47,12 @@ func main() {
 			log.Fatalf("import report: %v", err)
 		}
 		tuiOpt = tui.TuiOpt{Report: report, ReportPath: file}
+	} else if *ui == "web" && (*all || *forceUpd) {
+		log.Fatal("--all and --force-update require --ui=t")
 	}
 
 	if !*ver || cfgPath != "" {
-		if err := config.Load(cfgPath); err != nil {
+		if err := config.Load(cfgPath, *all, *forceUpd, *forceInetlookupUpd); err != nil {
 			log.Fatalf("config load err: %v", err)
 		}
 	}
@@ -71,45 +62,58 @@ func main() {
 	}
 
 	if config.Get().Debug {
-		debugLog := config.Get().DataPath("debug.log")
-		if err := os.MkdirAll(filepath.Dir(debugLog), 0o755); err != nil {
+		dataDir := config.Get().DataDir
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
 			log.Fatalf("debug log err: %v", err)
 		}
-		f, err := tea.LogToFile(debugLog, "debug")
+		f, err := os.OpenFile(filepath.Join(dataDir, "debug.log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 		if err != nil {
 			log.Fatalf("debug log err: %v", err)
 		}
 		defer f.Close()
+		log.SetOutput(f)
+		log.SetPrefix("debug ")
 	} else {
 		log.SetOutput(io.Discard)
 	}
 
-	// this is ignored if the ALL + auto-exit flags are set
-	if *forceUpd {
-		config.ForceUpdateFlag()
+	lookupCtx, stopLookup := context.WithCancel(context.Background())
+	defer stopLookup()
+	var forced <-chan error
+	var lookupDone <-chan struct{}
+	if importAll == "" {
+		forced, lookupDone = inetlookup.Init(lookupCtx)
 	}
 
-	if *forceInetlookupUpd {
-		config.ForceInetlookupUpdateFlag()
-	}
-
-	if *all {
-		config.AllFlag()
-	}
-
+	var runErr error
 	switch *ui {
 	case "t":
-		tui.Tui(tuiOpt)
+		tuiOpt.ForcedLookupResult = forced
+		runErr = tui.Tui(tuiOpt)
 	case "web":
-		webui.Webui()
-	default:
-		log.Fatalf("unknown --ui value: %s", *ui)
+		runErr = webui.Webui(forced)
 	}
 
-	// cleaning up some resources
-	if tuiOpt.Report == nil {
-		if c, ok := inetutil.KeyLogWriter().(io.Closer); ok {
-			c.Close()
-		}
+	stopLookup()
+	if lookupDone != nil {
+		<-lookupDone
 	}
+
+	if err := inetutil.CloseKeyLogs(); err != nil {
+		log.Printf("close TLS key logs: %v", err)
+	}
+	if runErr != nil {
+		fmt.Fprintln(os.Stderr, runErr)
+		os.Exit(1)
+	}
+}
+
+func nonEmptyFlag(name, kind, usage string, dst *string) {
+	flag.Func(name, usage, func(val string) error {
+		if val == "" {
+			return fmt.Errorf("%s path must not be empty", kind)
+		}
+		*dst = val
+		return nil
+	})
 }

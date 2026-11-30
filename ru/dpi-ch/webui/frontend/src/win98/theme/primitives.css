@@ -1,0 +1,8 @@
+:where(.win98-button, .win98-dialog, .win98-menu-bar, .win98-meter, .win98-popup-menu,
+  .win98-scrollbar, .win98-table, .win98-table-view, .win98-window) {
+  --win98-default-raised-bevel: inset 1px 1px #fff, inset -1px -1px #000, inset 2px 2px #dfdfdf, inset -2px -2px #808080;
+  --win98-default-preferred-bevel: inset 0 0 0 1px #000, inset 2px 2px #fff, inset -2px -2px #808080;
+  --win98-default-pressed-bevel: inset 1px 1px #000, inset -1px -1px #fff, inset 2px 2px #808080;
+  --win98-default-field-bevel: inset 1px 1px #808080, inset -1px -1px #fff;
+  --win98-default-window-bevel: inset 1px 1px #fff, inset -1px -1px #808080;
+}

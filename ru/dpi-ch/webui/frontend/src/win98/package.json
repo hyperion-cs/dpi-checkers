@@ -1,0 +1,41 @@
+{
+  "name": "win98",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./Button": "./controls/Button.vue",
+    "./CellFields": "./tables/CellFields.vue",
+    "./CellNumber": "./tables/CellNumber.vue",
+    "./ConnectionButton": "./desktop/tray/ConnectionButton.vue",
+    "./CopyValue": "./controls/CopyValue.vue",
+    "./Desktop": "./desktop/Desktop.vue",
+    "./Dialog": "./windows/Dialog.vue",
+    "./Disclosure": "./layout/Disclosure.vue",
+    "./DisclosureGroup": "./layout/DisclosureGroup.vue",
+    "./FilterLegend": "./feedback/FilterLegend.vue",
+    "./InlineList": "./layout/InlineList.vue",
+    "./MenuBar": "./navigation/MenuBar.vue",
+    "./MessageIcon": "./feedback/MessageIcon.vue",
+    "./PixelText": "./theme/PixelText.vue",
+    "./ProgressBar": "./feedback/ProgressBar.vue",
+    "./PropertyCell": "./tables/PropertyCell.vue",
+    "./PropertyTable": "./tables/PropertyTable.vue",
+    "./SoundButton": "./desktop/tray/SoundButton.vue",
+    "./StatusBar": "./feedback/StatusBar.vue",
+    "./StatusText": "./feedback/StatusText.vue",
+    "./Table": "./tables/Table.vue",
+    "./TableCell": "./tables/TableCell.vue",
+    "./TableScrollArea": "./tables/TableScrollArea.vue",
+    "./Tabs": "./navigation/Tabs.vue",
+    "./Toolbar": "./layout/Toolbar.vue",
+    "./TrayButton": "./desktop/tray/TrayButton.vue",
+    "./Window": "./windows/Window.vue",
+    "./WindowContent": "./windows/WindowContent.vue",
+    "./contextCommands": "./navigation/context-commands.js",
+    "./socket": "./transport/socket.js"
+  },
+  "peerDependencies": {
+    "vue": "^3.5.0"
+  }
+}

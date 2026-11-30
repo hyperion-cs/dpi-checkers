@@ -2,49 +2,29 @@ package testutil
 
 import (
 	"net"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/config"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/internal/configtest"
 )
 
-func saveConfig(t *testing.T) *config.Config {
-	t.Helper()
-	cfg := config.Get()
-	saved := *cfg
-	t.Cleanup(func() { *cfg = saved })
-	return cfg
-}
-
 func WebhostConfig(t *testing.T) *config.Config {
-	const geoLiteFixtures = "../../inetlookup/testdata/geolite2_csv"
-
 	t.Helper()
-	cfg := saveConfig(t)
+	cfg := config.Clone()
+	cfg.DataDir = t.TempDir()
 	cfg.Checkers.Webhost.Workers = 1
 	cfg.Checkers.Webhost.FarmTimeout = 0
 	cfg.Subnetfilter.Workers = 1
 	cfg.WebhostFarm.Workers = 1
-	cfg.InetlookupGeolitecsv.CidrAs = filepath.Join(geoLiteFixtures, "cidr2as_ipv4.csv")
-	cfg.InetlookupGeolitecsv.CidrCountry = filepath.Join(geoLiteFixtures, "cidr2countryIso_ipv4.csv")
-	cfg.InetlookupGeolitecsv.GeonameidCountry = filepath.Join(geoLiteFixtures, "geonameId2country_en.csv")
+	cfg.InetUtil.Fingerprint = "chrome"
 	return cfg
 }
 
 func DnsConfig(t *testing.T, raw string) *config.Config {
 	t.Helper()
-	cfg := saveConfig(t)
-	file := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(file, []byte(raw), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := config.Load(file); err != nil {
-		t.Fatal(err)
-	}
-	return cfg
+	return configtest.OverrideYaml(t, raw)
 }
 
 func DnsServer(t *testing.T, nxdomain string) string {

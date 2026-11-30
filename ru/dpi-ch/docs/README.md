@@ -87,7 +87,7 @@ A logical question comes up: how do we set this up? With a new approach — "fil
   Example: `as(24940)` — returns a set of subnets announced by AS24940.
 - `country(x1,...,xn)`, where `x` is the [ISO 3166-1 alpha-2](https://en.wikipedia.org/wiki/List_of_ISO_3166_country_codes) country code.
 
-  Example: `country("he", "fi")` — returns a set of all subnets located in Germany or Finland.
+  Example: `country("de", "fi")` — returns a set of all subnets located in Germany or Finland.
 - `subnet(x1,...,xn)`, where `x` is one of the following:
   - _subnet_ — just a subnet specified manually in cidr notation (up to `/32` for ipv4);
   - _ip_ — for the specified IP addr, an minimal subnet is obtained (from AS that announce this IP), and it is then used as _subnet_ (two-phase search);
@@ -101,7 +101,7 @@ A logical question comes up: how do we set this up? With a new approach — "fil
 
 Each filter returns a set of subnets that satisfy that filter. They also support multiple arguments and can be combined using logical AND/OR and groups.<br>
 Example 1: `(org("hetzner", "digitalocean") && country("de", "fi")) || as(199524, 53667)`<br>
-Example 2: `org("hetzner") && country("he")` — returns a set of subnets that are owned by Hetzner and used in hosts in Germany.
+Example 2: `org("hetzner") && country("de")` — returns a set of subnets that are owned by Hetzner and used in hosts in Germany.
 
 The default configuration already includes default filter options for popular web services and infrastructure providers (see below), but we hope you will be able to take full benefit of this flexible feature to suit your needs. By the way, this mechanism inside dpi-ch is called _subnetfilter_ and it works locally without the internet.
 
@@ -109,39 +109,29 @@ The default configuration already includes default filter options for popular we
 - [x] Comprehensive DNS checker (leak test, detection of response spoofing, server hijacking, etc.);
 - [ ] Trigger blocks checker;
 - [x] More detailed information in checkers (_statuses, reasons, etc._);
-- [ ] TLS certificate hijacking detection in _webhost_ checker;
+- [x] TLS certificate hijacking detection in _webhost_ checker;
 - [ ] Option to temporarily freeze the list of hosts in _webhost_ checker;
 - [x] Estimation of internet connection speed (including shaping/slowdown detection) in _webhost_ checker;
 - [x] Detecting subnets for CIDR whitelists;
-- [ ] Detecting hostnames for for SNI whitelists;
+- [ ] Detecting hostnames for SNI whitelists;
 - [ ] Integration with [zapret](https://github.com/bol-van/zapret2) to find optimal strategies;
 - [x] Android version (via [Termux](https://github.com/termux/termux-app));
-- [ ] Web UI in addition to TUI (backend is already architecturally separated from frontend);
+- [x] Web UI in addition to TUI;
 - And a few other minor things.
 
 :bulb: Want anything else? Create an [issue](https://github.com/hyperion-cs/dpi-checkers/issues) or [PR](https://github.com/hyperion-cs/dpi-checkers/pulls).
 
-## Understanding the results
+## Interface modes
 
-We hope most values and the logic behind the results are more or less clear, but below we explain a few things we thought were worth clarifying.
+#### TUI
 
-#### Webhost checker
+`dpich` opens the terminal interface (TUI) by default.
 
-##### Cert SAN/CN
+#### Web UI
 
-Only the "primary" domain extracted from the certificate (selected using special rules) is shown, along with a few attributes, because more information simply won't fit. `ALL` mode exports everything available (also included in logs in debug mode).
+Run `dpich --ui=web` to start the web interface.
 
-The attributes in the `Cert SAN/CN` column are:
-
-| Attribute | Meaning |
-|---|---|
-| Trailing `+` | The certificate contains other domain names (even after wildcard merging, etc.). |
-| Leading `[*.]` | The certificate includes both the wildcard and its base domain (e.g. `*.site.com` + `site.com`). |
-| Leading `*.` | The certificate includes only the wildcard form of this domain. |
-| Leading `///.` | The name is too long and has been shortened to TLD+1. |
-| Leading `///` | The name is too long even after shortening to TLD+1 and has been truncated. |
-
-Attributes can be combined: `[*.]site.com+` means the certificate includes `site.com`, `*.site.com`, and other domain names.
+Web mode prints URLs based on the network interfaces it detects at startup. The list is a hint and may omit reachable addresses or include addresses unavailable from your device.
 
 ## Configuration
 You can view the default configuration [here](https://github.com/hyperion-cs/dpi-checkers/blob/main/ru/dpi-ch/config/default.yaml) (incl. as an example; some options are internal and are not intended to be changed by users).<br>
@@ -159,6 +149,9 @@ Press `p` in the tui to switch between these paths in the footer. Relative data 
 Structure of primary options (internal hidden):
 ```yaml
 debug: # bool; if true, debug info will be saved to the debug.log file in the data directory
+
+webui:
+  port: # int; TCP port on all interfaces (0.0.0.0, ::)
 
 checkers: # checkers, available in the dpi-ch utility
   cidrwhitelist: # aka cidrwhitelist checker
@@ -195,26 +188,27 @@ checkers: # checkers, available in the dpi-ch utility
     tcp-write-buf:            # int; tcp/tls write buffer size (expert warn: only change if you know what you are doing)
     tcp-read-buf:             # int; tcp/tls read buffer size (also only for experts)
     tcp1620-n-bytes:          # int; size of random payload for tcp 16-20 (also only for experts)
-    siberian-conn-count:      # int; number of connections to "suspicious" server that is sufficient to trigger restriction
     siberian-fingerprint:     # string; specifies which browser fingerprint will be used for "siberian" restrictions check;
                               #         has higher priority than inetutil => fingerprint;
                               #         supported values: chrome (v133), firefox (v120), safari (v16.0), ios (v14),
                               #                           android (v11), edge (v85), 360 (v7.5), qq (v11.1)
     table-max-visible-rows:   # int; number of visible rows in the results table (if there are more, scrolling is available)
     http-static-headers:      # map[string]string; http headers that will be sent as part of requests to hosts
-    exclude-default-sections: # bool; exclude default sections from checks (and menu) if custom ones are specified
+    exclude-default-sections: # bool; exclude default sections from checks (and menu)
 
   dns: # aka dns checker
     table-max-visible-rows: # int; number of visible rows in results tables (if there are more, scrolling is available)
 
     resolve:
+      check-system: # bool; also check the OS default system resolver for response/NXDOMAIN spoofing
+
       plain-opt:
-        query-timeout:    # time.Duration; timeout for one plain DNS lookup; also used for DoH bootstrap
+        query-timeout:    # time.Duration; timeout for one plain DNS lookup
         provider-timeout: # time.Duration; total budget for one provider's plain checks, including filters and hijacking
         workers:          # int; number of parallel plain dns workers
 
       doh-opt:
-        query-timeout:       # time.Duration; timeout for one DoH request, including TCP, TLS and the full response body
+        query-timeout:       # time.Duration; timeout for DoH bootstrap lookups and for one DoH HTTP/TLS request
         provider-timeout:    # time.Duration; total budget for one provider's DoH checks, including bootstrap and filters
         workers:             # int; number of parallel doh workers
         path:                # string; doh endpoint path
@@ -251,7 +245,7 @@ all: # all checks mode settings (result will be saved to a file)
              #           supported values: whoami, cidrwhitelist, webhost, dns
   ts-format: # string; timestamp format in the output file name, go-style: https://pkg.go.dev/time#pkg-constants
   prefix:    # string; prefix for the results file; may include the absolute path to a directory (e.g.: /etc/prefix_);
-             #         result file path: prefix + ts-format
+             #         result file path: prefix + ts-format + "." + format
   auto-exit: # bool; automatically exit dpich when checks are complete and report is saved
 
 
@@ -275,7 +269,7 @@ inetutil: # used for all network operations (incl. tcp/tls operation and http re
   key-log-path:    # string; if set, the (pre)-master-secret log will be written to this path; useful for wireshark
   browser-headers: # map[string]string; http headers that will be sent as part of requests
 
-updater: # used to automatically update the dpi-ch utility and related stuff (e.g., geoip)
+updater: # used to automatically update the dpi-ch executable
   enabled: # bool; if true, updates will be enabled
   period:  # time.Duration; frequency of update checks (by default, no more than once per day)
 ```
@@ -302,6 +296,6 @@ It so happens that similar projects (unrelated to ours) are under development at
 - [charmbracelet/bubbletea](https://github.com/charmbracelet/bubbletea)
 - [go4.org/netipx](https://go4.org/netipx)
 - [expr-lang/expr](https://github.com/expr-lang/expr)
-- [efraction-networking/utls](https://github.com/refraction-networking/utls)
+- [refraction-networking/utls](https://github.com/refraction-networking/utls)
 - [spf13/viper](https://github.com/spf13/viper)
 - [creativeprojects/go-selfupdate](https://github.com/creativeprojects/go-selfupdate)

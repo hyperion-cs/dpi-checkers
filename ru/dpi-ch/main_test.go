@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestEmptyImportAll(t *testing.T) {
+func TestInvalidFlags(t *testing.T) {
 	if args := flag.Args(); len(args) > 0 {
 		os.Args = append(os.Args[:1], args...)
 		flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
@@ -16,10 +16,20 @@ func TestEmptyImportAll(t *testing.T) {
 		return
 	}
 
-	// --version keeps this test offline even if the empty import flag is ignored.
-	cmd := exec.Command(os.Args[0], "-test.run=^TestEmptyImportAll$", "--", "--import-all=", "--all", "--version")
-	out, err := cmd.CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "report path must not be empty") {
-		t.Fatalf("empty --import-all: %v\n%s", err, out)
+	for _, test := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"empty import", []string{"--import-all=", "--all", "--version"}, "report path must not be empty"},
+		{"unknown UI", []string{"--ui=invalid"}, "unknown --ui value: invalid"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			args := append([]string{"-test.run=^TestInvalidFlags$", "--"}, test.args...)
+			out, err := exec.Command(os.Args[0], args...).CombinedOutput()
+			if err == nil || !strings.Contains(string(out), test.want) {
+				t.Fatalf("got %v and output %q, want error with %q", err, out, test.want)
+			}
+		})
 	}
 }

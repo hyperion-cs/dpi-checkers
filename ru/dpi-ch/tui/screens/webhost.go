@@ -3,10 +3,11 @@ package screens
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
-	"unicode/utf8"
 
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/table"
@@ -14,53 +15,38 @@ import (
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/checkers/fullcheck"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/checkers/webhost"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/config"
-	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetlookup"
-	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetutil"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/tui/primitives"
-	"golang.org/x/net/publicsuffix"
 )
 
 type webhostModel struct {
-	fetching    bool
-	spinner     spinner.Model
+	fetchState
+	canceled    bool
 	progress    string
 	table       table.Model
+	items       []fullcheck.WebhostItemDto
 	farmTimeout bool
 	farmLimit   time.Duration
 	err         error
-
-	out webhost.RunOut
+	out         webhost.RunOut
 }
 
-type webhostProducerStartedMsg struct {
-	out webhost.RunOut
-}
+type webhostProducerStartedMsg struct{ out webhost.RunOut }
 type webhostProducerDoneMsg webhost.Summary
 type webhostItemMsg webhost.Item
-type webhostProgressMsg string
+type webhostDiscoveredMsg webhost.Discovery
 
 func newWebhostModel() *webhostModel {
-	spin := primitives.NewSpinner()
-
-	t := table.New(
-		table.WithFocused(true),
-		table.WithStyles(primitives.TableStyle(true)),
-		table.WithKeyMap(primitives.TableKeyMap()),
-	)
-
-	return &webhostModel{
-		table:   t,
-		spinner: spin,
-	}
+	t := primitives.NewTable(true)
+	t.Help.ShortSeparator = primitives.DotChar
+	return &webhostModel{table: t, fetchState: newFetchState(false)}
 }
 
 func openWebhost(ctx context.Context, targets []config.WebhostTarget) (Screen, tea.Cmd) {
 	model := newWebhostModel()
 	model.fetching = true
+	model.progress = "webhost checker => running..."
 	model.farmLimit = config.Get().Checkers.Webhost.FarmTimeout
-	start := func() tea.Msg {
-		return webhostProducerStartedMsg{out: webhost.Run(ctx, targets)}
-	}
+	start := func() tea.Msg { return webhostProducerStartedMsg{out: webhost.Run(ctx, targets)} }
 	return model, tea.Batch(model.spinner.Tick, start)
 }
 
@@ -72,70 +58,42 @@ func (model *webhostModel) Update(msg tea.Msg) tea.Cmd {
 	case webhostItemMsg:
 		model.processItem(msg)
 		return webhostConsumerCmd(model.out)
-	case webhostProgressMsg:
-		model.progress = string(msg)
+	case webhostDiscoveredMsg:
+		if msg.Found > 0 {
+			model.progress = fmt.Sprintf("webhost checker => discovered hosts: %d", msg.Found)
+		}
 		return webhostConsumerCmd(model.out)
 	case webhostProducerDoneMsg:
-		model.fetching = false
-		model.farmTimeout = msg.FarmTimeout
-		model.err = msg.Err
+		if model.finish() {
+			model.canceled = true
+		}
+		model.farmTimeout, model.err = msg.FarmTimeout, msg.Err
 	case tea.KeyPressMsg:
 		var cmd tea.Cmd
 		model.table, cmd = model.table.Update(msg)
 		return cmd
 	case spinner.TickMsg:
-		if model.fetching {
-			var cmd tea.Cmd
-			model.spinner, cmd = model.spinner.Update(msg)
-			return cmd
-		}
+		return model.tick(msg)
 	}
 	return nil
 }
 
-func webhostConsumerCmd(out webhost.RunOut) tea.Cmd {
-	return func() tea.Msg {
-		for out.Out != nil || out.Progress != nil {
-			select {
-			case v, ok := <-out.Out:
-				if !ok {
-					out.Out = nil
-					continue
-				}
-				return webhostItemMsg(v)
-			case v, ok := <-out.Progress:
-				if !ok {
-					out.Progress = nil
-					continue
-				}
-				return webhostProgressMsg(v)
-			}
-		}
-
-		return webhostProducerDoneMsg(<-out.Summary)
-	}
-}
-
 func (model *webhostModel) View() string {
 	var r string
-	cfg := config.Get().Checkers.Webhost
+	limit := config.Get().Checkers.Webhost.TableMaxVisibleRows
 	total := len(model.table.Rows())
-
 	if total > 0 {
-		cursor := model.table.Cursor() + 1
 		over := ""
-		if total > cfg.TableMaxVisibleRows {
+		if total > limit {
 			over = " 👀"
 		}
-
 		inner := model.table.View() +
 			"\n " + model.table.HelpView() +
-			primitives.SubtleStyle.Render(fmt.Sprintf("; cursor: %d/%d%s", cursor, total, over))
-
+			primitives.SubtleStyle.Render(fmt.Sprintf("; cursor: %d/%d%s", model.table.Cursor()+1, total, over))
 		r += primitives.TableOuterBorderStyle().Render(inner) + "\n\n"
 	}
 	if model.fetching {
-		r += fmt.Sprintf("%s %s\n", model.spinner.View(), model.progress)
+		r += model.statusLine(model.progress) + "\n"
 	}
 	if model.farmTimeout {
 		r += "⏰ farming timeout exceeded"
@@ -144,165 +102,106 @@ func (model *webhostModel) View() string {
 		}
 		r += "\n"
 	}
-	if model.err != nil {
-		r += "⚠️ error: " + primitives.TerminalText(model.err.Error()) + "\n"
+	if model.canceled || errors.Is(model.err, context.Canceled) {
+		r += "⚠️ canceled\n"
+	} else if model.err != nil {
+		r += resultErrorText(model.err, "⚠️ error: "+primitives.TerminalText(model.err.Error())) + "\n"
 	}
-	r += fmt.Sprintf("count: %d pcs.", total)
-	return r
+	return r + fmt.Sprintf("count: %d pcs.", total)
 }
 
-type webhostTableItem struct {
-	group      string
-	info       inetlookup.IpInfoStrings
-	alive      error
-	tcp1620    error
-	siberian   error
-	tlsVersion string
-	san        []string
-	cn         string
-	txKbps     *float64
-	rxKbps     *float64
+func webhostConsumerCmd(out webhost.RunOut) tea.Cmd {
+	return func() tea.Msg {
+		for out.Out != nil || out.Discovered != nil {
+			select {
+			case v, ok := <-out.Out:
+				if !ok {
+					out.Out = nil
+					continue
+				}
+				return webhostItemMsg(v)
+			case v, ok := <-out.Discovered:
+				if !ok {
+					out.Discovered = nil
+					continue
+				}
+				return webhostDiscoveredMsg(v)
+			}
+		}
+		return webhostProducerDoneMsg(<-out.Summary)
+	}
 }
 
-func (model *webhostModel) applyItems(items []webhostTableItem) {
-	cfg := config.Get().Checkers.Webhost
-	rows := model.table.Rows()
-	for _, item := range items {
-		speed := "⚠️ skip"
-		if item.txKbps != nil && item.rxKbps != nil {
-			speed = fmt.Sprintf("↑%.1f ↓%.1f", *item.txKbps, *item.rxKbps)
-		}
-		rows = append(rows, primitives.TerminalRow(table.Row{
-			item.group, item.info.Org, item.info.Asn,
-			primitives.CountryIsoToFlagEmoji(item.info.Location) + " " + item.info.Location,
-			item.info.Ip, item.info.Subnet,
-			webhostPrettyAlive(item.alive), item.tlsVersion, webhostPrettySanCn(item.san, item.cn),
-			webhostPrettyTcp1620(item.tcp1620), webhostPrettySiberian(item.siberian), speed,
-		}))
-	}
-	slices.SortFunc(rows, func(a, b table.Row) int {
-		const ru = "🇷🇺 RU"
-		if a[3] == ru && b[3] != ru {
-			return 1
-		}
-		if a[3] != ru && b[3] == ru {
+func webhostRowKey(item fullcheck.WebhostItemDto) string {
+	return item.Group + "\x00" + item.IP + "\x00" + strconv.Itoa(item.Port) + "\x00" + item.Sni
+}
+
+func (model *webhostModel) applyItems(items []fullcheck.WebhostItemDto) {
+	limit := config.Get().Checkers.Webhost.TableMaxVisibleRows
+	restoreCursor := saveCursor(&model.table, model.items, webhostRowKey)
+
+	model.items = append(model.items, items...)
+	slices.SortStableFunc(model.items, func(a, b fullcheck.WebhostItemDto) int {
+		if aRu, bRu := a.Location == "RU", b.Location == "RU"; aRu != bRu {
+			if aRu {
+				return 1
+			}
 			return -1
 		}
-
-		return cmp.Compare(a[0], b[0]) // by group
+		return cmp.Compare(primitives.TerminalText(a.Group), primitives.TerminalText(b.Group))
 	})
 
-	columns := []table.Column{
-		{Title: "Group", Width: primitives.TableCellMaxLen(rows, 0, 5)},
-		{Title: "Org", Width: primitives.TableCellMaxLen(rows, 1, 3)},
-		{Title: "AS", Width: primitives.TableCellMaxLen(rows, 2, 7)},
-		{Title: "Loc", Width: 5},
-		{Title: "IP", Width: primitives.TableCellMaxLen(rows, 4, 2)},
-		{Title: "Prefix", Width: primitives.TableCellMaxLen(rows, 5, 6)},
-		{Title: "Alive", Width: primitives.TableCellMaxLen(rows, 6, 6)},
-		{Title: "TlsV", Width: primitives.TableCellMaxLen(rows, 7, 4)},
-		{Title: "Cert SAN/CN", Width: primitives.TableCellMaxLen(rows, 8, 4)},
-		{Title: "Tcp 16-20", Width: primitives.TableCellMaxLen(rows, 9, 9)},
-		{Title: "Siberian", Width: primitives.TableCellMaxLen(rows, 10, 8)},
-		{Title: "Burst kb/s", Width: primitives.TableCellMaxLen(rows, 11, 10)},
+	rows := make([]table.Row, 0, len(model.items))
+	for _, item := range model.items {
+		tlsVer := ""
+		if item.Tls != nil {
+			tlsVer = item.Tls.V
+		}
+		tcp1620 := fullcheck.ErrorFromStatus(item.Tcp1620)
+		siberian := fullcheck.ErrorFromStatus(item.Siberian)
+		rows = append(rows, primitives.TerminalRow(table.Row{
+			cmp.Or(item.Group, "—"),
+			cmp.Or(item.Org, "—"),
+			cmp.Or(item.AS, "—"),
+			cmp.Or(formatLocationFlag(item.Location), "—"),
+			webhostPrettyIpCell(item.IP, item.IpKind),
+			cmp.Or(item.Prefix, "—"),
+			webhostPrettyAlive(fullcheck.ErrorFromStatus(item.Alive)),
+			cmp.Or(tlsVer, "—"),
+			webhostPrettyCertCell(item.Tls),
+			webhostPrettyRestriction(webhost.Tcp1620Outcome(tcp1620), tcp1620),
+			webhostPrettyRestriction(webhost.SiberianOutcome(siberian), siberian),
+			webhostPrettyTiming(item.TcpMs, item.TlsMs, item.HttpMs),
+		}))
 	}
 
+	columns := primitives.AutoColumns(rows, []primitives.ColumnSpec{
+		{Title: "Group"},
+		{Title: "Org"},
+		{Title: "AS", MinWidth: 7},
+		{Title: "Loc", FixedWidth: 5},
+		{Title: "IP"},
+		{Title: "Prefix"},
+		{Title: "Alive", MinWidth: 6},
+		{Title: "TlsV"},
+		{Title: "Cert SAN/CN"},
+		{Title: "Tcp 16-20"},
+		{Title: "Siberian"},
+		{Title: "Timing"},
+	})
 	model.table.SetColumns(columns)
 	model.table.SetRows(rows)
-	model.table.SetHeight(primitives.TableHeight(model.table.Rows(), cfg.TableMaxVisibleRows))
-	model.table.SetWidth(primitives.TableWidth(model.table.Columns()))
-
+	model.table.SetHeight(primitives.TableHeight(rows, limit))
+	model.table.SetWidth(primitives.TableWidth(columns))
+	restoreCursor(model.items)
 }
 
 func (model *webhostModel) processItem(msg webhostItemMsg) {
+	item := fullcheck.WebhostItem(webhost.Item(msg))
 	model.progress = fmt.Sprintf(
-		`webhost checker => for "%s" host is ready: %v`,
-		msg.Group,
-		msg.Result.IpInfo.Ip,
+		`webhost checker => for "%s" host is ready: %s`,
+		primitives.TerminalText(msg.Group),
+		cmp.Or(item.IP, "—"),
 	)
-
-	item := webhostTableItem{
-		group: msg.Group, info: inetlookup.IpInfoAsStrings(msg.Result.IpInfo),
-		alive: msg.Result.Alive, tcp1620: msg.Result.Tcp1620, siberian: msg.Result.Siberian,
-		tlsVersion: msg.Result.Tls.VersionString(),
-	}
-	if msg.Result.Tls != nil {
-		item.san, item.cn = msg.Result.Tls.San, msg.Result.Tls.Cn
-	}
-	item.txKbps, item.rxKbps = msg.Result.Throughput.Kbps()
-	model.applyItems([]webhostTableItem{item})
-}
-
-func webhostPrettyAlive(err error) string {
-	switch err {
-	case nil:
-		return "🟢 yes"
-	case inetutil.ErrHttpMalformedResponse:
-		return "🟢 custom http"
-	case fullcheck.ErrUnknownReason:
-		return unknownResultText
-	case inetutil.ErrTlsInvalidKeyShare, inetutil.ErrTlsBadRecordMac:
-		return fmt.Sprintf("⚠️ %s", err)
-	}
-
-	return fmt.Sprintf("🔴 %s", err)
-}
-
-func webhostPrettyTcp1620(err error) string {
-	switch err {
-	case nil:
-		return "✅ no"
-	case inetutil.ErrTcpWriteTimeout, inetutil.ErrTcpReadTimeout:
-		return "❗️detected"
-	case webhost.ErrSkip:
-		return "⚠️ skip"
-	case inetutil.ErrTlsWriteBrokenPipe:
-		return "⚠️ not supported by host"
-	default:
-		return resultErrorText(err, fmt.Sprintf("⚠️ %s", err))
-	}
-}
-
-func webhostPrettySanCn(san []string, cn string) string {
-	const sub, max = 15, 25
-	x := inetutil.TlsSanCn(san, cn)
-	res := x.Name
-	if res == "" {
-		res = "—"
-	}
-
-	if utf8.RuneCountInString(x.Name) > max {
-		if name, err := publicsuffix.EffectiveTLDPlusOne(x.Name); err == nil && utf8.RuneCountInString(name) <= max {
-			res = "///." + name
-		} else {
-			runes := []rune(x.Name)
-			res = "///" + string(runes[len(runes)-sub:])
-		}
-	}
-
-	switch {
-	case x.Single && x.Wild:
-		res = "[*.]" + res
-	case x.Wild:
-		res = "*." + res
-	}
-
-	if x.Some {
-		res += "+"
-	}
-
-	return res
-}
-
-func webhostPrettySiberian(err error) string {
-	switch err {
-	case nil:
-		return "✅ no"
-	case inetutil.ErrTlsHandshakeTimeout, inetutil.ErrTlsHandshakeFail:
-		return "❗️detected"
-	case webhost.ErrSkip:
-		return "⚠️ skip"
-	default:
-		return resultErrorText(err, fmt.Sprintf("⚠️ %s", err))
-	}
+	model.applyItems([]fullcheck.WebhostItemDto{item})
 }

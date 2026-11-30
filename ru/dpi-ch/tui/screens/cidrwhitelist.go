@@ -2,24 +2,25 @@ package screens
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/checkers/cidrwhitelist"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetutil"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/tui/primitives"
 )
 
 type cidrwhitelistModel struct {
-	fetching bool
-	spinner  spinner.Model
-	err      error
+	fetchState
+	err error
 }
 
 type cidrwhitelistResultMsg struct{ err error }
 
 func openCidrWhitelist(ctx context.Context) (Screen, tea.Cmd) {
-	model := &cidrwhitelistModel{fetching: true, spinner: primitives.NewSpinner()}
+	model := &cidrwhitelistModel{fetchState: newFetchState(true)}
 	return model, tea.Batch(model.spinner.Tick, func() tea.Msg {
 		return cidrwhitelistResultMsg{err: cidrwhitelist.Check(ctx)}
 	})
@@ -28,30 +29,30 @@ func openCidrWhitelist(ctx context.Context) (Screen, tea.Cmd) {
 func (model *cidrwhitelistModel) Update(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
 	case cidrwhitelistResultMsg:
-		model.fetching = false
+		model.finish()
 		model.err = msg.err
 	case spinner.TickMsg:
-		if model.fetching {
-			var cmd tea.Cmd
-			model.spinner, cmd = model.spinner.Update(msg)
-			return cmd
-		}
+		return model.tick(msg)
 	}
 	return nil
 }
 
 func (model *cidrwhitelistModel) View() string {
 	if model.fetching {
-		return fmt.Sprintf("%s fetching...", model.spinner.View())
+		return model.statusLine("fetching...")
 	}
-	switch model.err {
-	case nil:
+	switch {
+	case model.err == nil:
 		return primitives.OkStyle.Render("You're NOT under one ;)")
-	case cidrwhitelist.ErrDetected:
+	case model.err == cidrwhitelist.ErrDetected:
 		return primitives.DangerStyle.Render("You're UNDER one :(")
-	case cidrwhitelist.ErrNoInetAccess:
+	case model.err == cidrwhitelist.ErrNoInetAccess:
 		return primitives.WarningStyle.Render("It seems that there is no Internet access (even to resources from the whitelist).")
+	case errors.Is(model.err, context.Canceled):
+		return primitives.WarningStyle.Render("⚠️ canceled")
+	case errors.Is(model.err, inetutil.ErrLocalInterface):
+		return primitives.WarningStyle.Render(primitives.TerminalText(model.err.Error()))
 	default:
-		return primitives.WarningStyle.Render(resultErrorText(model.err, "Internal error ;("))
+		return primitives.WarningStyle.Render(resultErrorText(model.err, fmt.Sprintf("error: %s", primitives.TerminalText(model.err.Error()))))
 	}
 }

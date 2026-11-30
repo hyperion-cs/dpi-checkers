@@ -81,6 +81,16 @@ jobs:
           go-version-file: ru/dpi-ch/go.mod
           cache-dependency-path: ru/dpi-ch/go.sum
 
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: ru/dpi-ch/webui/frontend/package-lock.json
+
+      - name: Build web frontend
+        run: go generate ./webui/frontend
+        working-directory: ru/dpi-ch
+
       - name: Setup Android NDK
         if: matrix.goos == 'android'
         id: setup-ndk

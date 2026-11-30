@@ -1,59 +1,104 @@
 package inetutil
 
 import (
-	"bufio"
-	"bytes"
+	"cmp"
 	"context"
+	stdtls "crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
-	"net/http"
 	"net/netip"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/config"
 	tls "github.com/refraction-networking/utls"
 )
 
-var (
-	ErrTcpConnReset          = errors.New("tcp: connection reset")
-	ErrTcpConnTimeout        = errors.New("tcp: connection timeout")
-	ErrTcpWriteTimeout       = errors.New("tcp: write timeout")
-	ErrTcpReadTimeout        = errors.New("tcp: read timeout")
-	ErrTlsCertificateInvalid = errors.New("tls: certificate invalid")
-	ErrTlsHandshakeTimeout   = errors.New("tls: handshake timeout")
-	ErrTlsHandshakeFail      = errors.New("tls: handshake failure")
-	ErrTlsInternal           = errors.New("tls: internal error")
-	ErrTlsBadRecordMac       = errors.New("tls: bad record MAC")
-	ErrTlsInvalidKeyShare    = errors.New("tls: invalid key share")
-	ErrTlsWriteBrokenPipe    = errors.New("tls: broken write pipe")
-	ErrHttpMalformedResponse = errors.New("http: malformed response")
-	ErrInternal              = errors.New("net: internal error")
-
-	tlsMu                     sync.Mutex
-	tlsDialerLocalAddr        net.Addr
-	tlsDialerLocalAddrHandled bool
+const (
+	tlsAlertBadRecordMac          tls.AlertError = 20
+	tlsAlertHandshakeFailure      tls.AlertError = 40
+	tlsAlertInternalError         tls.AlertError = 80
+	tlsAlertUnrecognizedName      tls.AlertError = 112
+	tlsAlertNoApplicationProtocol tls.AlertError = 120
 )
 
-var Fingerprints = map[string]*tls.ClientHelloID{
-	"chrome":  &tls.HelloChrome_133,
-	"firefox": &tls.HelloFirefox_120,
-	"safari":  &tls.HelloSafari_16_0,
-	"ios":     &tls.HelloIOS_14,
-	"android": &tls.HelloAndroid_11_OkHttp,
-	"edge":    &tls.HelloEdge_85,
-	"360":     &tls.Hello360_7_5,
-	"qq":      &tls.HelloQQ_11_1,
+var (
+	ErrTcpConnReset          = &netErr{"tcp: connection reset"}
+	ErrTcpConnClosed         = &netErr{"tcp: closed"}
+	ErrTcpConnTimeout        = &netErr{"tcp: connection timeout"}
+	ErrTcpWriteTimeout       = &netErr{"tcp: write timeout"}
+	ErrTcpReadTimeout        = &netErr{"tcp: read timeout"}
+	ErrTlsCertificateInvalid = &netErr{"tls: certificate invalid"}
+	ErrTlsHandshakeTimeout   = &netErr{"tls: handshake timeout"}
+	ErrTlsHandshakeFail      = &netErr{"tls: handshake failure"}
+	ErrTlsInternal           = &netErr{"tls: internal error"}
+	ErrTlsUnrecognizedName   = &netErr{"tls: unrecognized name"}
+	ErrTlsNoAlpn             = &netErr{"tls: no alpn"}
+	ErrTlsNotTls             = &netErr{"tls: not tls"}
+	ErrTlsBadRecordMac       = &netErr{"tls: bad record MAC"}
+	ErrTlsInvalidKeyShare    = &netErr{"tls: invalid key share"}
+	ErrTlsWriteBrokenPipe    = &netErr{"tls: broken write pipe"}
+	ErrHttpMalformedResponse = &netErr{"http: malformed response"}
+	ErrInternal              = &netErr{"net: internal error"}
+	ErrUnknownFingerprint    = errors.New("inetutil: unknown TLS fingerprint")
+
+	fingerprints = map[string]*tls.ClientHelloID{
+		"chrome":  &tls.HelloChrome_133,
+		"firefox": &tls.HelloFirefox_120,
+		"safari":  &tls.HelloSafari_16_0,
+		"ios":     &tls.HelloIOS_14,
+		"android": &tls.HelloAndroid_11_OkHttp,
+		"edge":    &tls.HelloEdge_85,
+		"360":     &tls.Hello360_7_5,
+		"qq":      &tls.HelloQQ_11_1,
+	}
+	knownTlsAlerts = map[tls.AlertError]error{
+		tlsAlertHandshakeFailure:      ErrTlsHandshakeFail,
+		tlsAlertInternalError:         ErrTlsInternal,
+		tlsAlertUnrecognizedName:      ErrTlsUnrecognizedName,
+		tlsAlertNoApplicationProtocol: ErrTlsNoAlpn,
+		tlsAlertBadRecordMac:          ErrTlsBadRecordMac,
+	}
+	knownErrSubstrings = []struct {
+		substr string
+		err    error
+	}{
+		{"handshake failure", ErrTlsHandshakeFail},
+		{"tls: internal error", ErrTlsInternal},
+		{"unrecognized name", ErrTlsUnrecognizedName},
+		{"no application protocol", ErrTlsNoAlpn},
+		{"first record does not look like a TLS handshake", ErrTlsNotTls},
+		{"bad record MAC", ErrTlsBadRecordMac},
+		{"invalid server key share", ErrTlsInvalidKeyShare},
+		{"malformed HTTP", ErrHttpMalformedResponse},
+		{"malformed response from server:", ErrHttpMalformedResponse},
+		{"connection error: PROTOCOL_ERROR", ErrHttpMalformedResponse},
+		{"stream error:", ErrHttpMalformedResponse},
+		{"received DATA on a HEAD request", ErrHttpMalformedResponse},
+		{"http2: frame too large", ErrHttpMalformedResponse},
+		{"connection reset", ErrTcpConnReset},
+		{"failed to read from server: EOF", ErrTcpConnClosed},
+		{"write: broken pipe", ErrTlsWriteBrokenPipe},
+	}
+
+	keyLogMu    sync.Mutex
+	keyLogFiles = make(map[string]*syncKeyLogFile)
+)
+
+type TlsTiming struct {
+	Tcp time.Duration
+	Tls time.Duration
 }
 
 type TlsConnOpt struct {
-	Ctx                 context.Context
 	Ip                  netip.Addr
 	Port                int
 	Sni                 string
@@ -61,271 +106,248 @@ type TlsConnOpt struct {
 	TcpWriteBuf         int
 	TcpReadBuf          int
 	TlsHandshakeTimeout time.Duration
-	InsecureVerify      bool
-	ClientHelloId       tls.ClientHelloID
-	OriginalAlpn        bool
+	VerifyCertificate   bool
+	Fingerprint         string
 }
 
-var keyLogMu sync.Mutex
-var keyLogWriter io.Writer
-
-func KeyLogWriter() io.Writer {
-	keyLogMu.Lock()
-	defer keyLogMu.Unlock()
-	cfg := config.Get().InetUtil
-
-	if cfg.KeyLogPath == "" {
-		return io.Discard
+type (
+	netErr       struct{ msg string }
+	handshakeOpt struct {
+		fingerprint       *tls.ClientHelloID
+		sni               string
+		verifyCertificate bool
+		timeout           time.Duration
+		keyLog            io.Writer
+		rootCAs           *x509.CertPool
 	}
-
-	if keyLogWriter == nil {
-		file, err := os.OpenFile(cfg.KeyLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-		if err != nil {
-			panic(err)
-		}
-		keyLogWriter = file
+	// utlsNetConn exposes an already-handshaked uTLS socket to net/http without
+	// implementing HandshakeContext, preventing net/http from retrying a handshake.
+	utlsNetConn struct {
+		net.Conn
+		uconn *tls.UConn
 	}
-	return keyLogWriter
+	syncKeyLogFile struct {
+		mu   sync.Mutex
+		file *os.File
+	}
+)
+
+func IsKnownErr(err error) bool {
+	_, ok := errors.AsType[*netErr](err)
+	return ok
 }
 
-// TODO (options):
-// - Set proto (http/https)
-func GetHandshakedUTlsConn(opt TlsConnOpt) (*tls.UConn, error) {
-	cfg := config.Get().InetUtil
-	ctx := opt.Ctx
-	if ctx == nil {
-		ctx = context.Background()
+func GetHandshakedUTlsConn(ctx context.Context, opt TlsConnOpt) (*tls.UConn, error) {
+	conn, _, err := GetHandshakedUTlsConnTimed(ctx, opt)
+	return conn, err
+}
+
+func GetHandshakedUTlsConnTimed(ctx context.Context, opt TlsConnOpt) (*tls.UConn, TlsTiming, error) {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil, TlsTiming{}, ctx.Err()
 	}
 
-	tcpDialer := net.Dialer{LocalAddr: tlsDefaultDialerLocalAddr()}
-	if opt.TcpConnTimeout != 0 {
-		tcpDialer.Timeout = opt.TcpConnTimeout
+	cfg := config.Get().InetUtil
+	fingerprint, err := lookupFingerprint(cmp.Or(opt.Fingerprint, cfg.Fingerprint))
+	if err != nil {
+		return nil, TlsTiming{}, err
+	}
+	tcpDialer, err := newDialer(cfg.Iface, "tcp")
+	if err != nil {
+		return nil, TlsTiming{}, err
+	}
+	tcpDialer.Timeout = opt.TcpConnTimeout
+	writer, err := keyLogWriter(cfg.KeyLogPath)
+	if err != nil {
+		return nil, TlsTiming{}, err
 	}
 
 	addr := net.JoinHostPort(opt.Ip.String(), strconv.Itoa(opt.Port))
-	tcpConn, err := tcpDialer.DialContext(ctx, "tcp", addr)
+	tcpStart := time.Now()
+	tcpConn, err := dialFrom(ctx, tcpDialer, "tcp", addr)
 	if err != nil {
-		if isTimeoutErr(err) {
-			return nil, ErrTcpConnTimeout
+		if errors.Is(err, ErrLocalInterface) {
+			return nil, TlsTiming{}, err
 		}
-		if handledErr, ok := tryHandleErr(err); ok {
-			return nil, handledErr
+		return nil, TlsTiming{}, classifyTlsErr(ctx, err, ErrTcpConnTimeout, false, "getHandshakedUTlsConn/Dial")
+	}
+	timing := TlsTiming{Tcp: time.Since(tcpStart)}
+
+	if rawTcpConn, ok := tcpConn.(*net.TCPConn); ok {
+		if opt.TcpWriteBuf != 0 {
+			_ = rawTcpConn.SetWriteBuffer(opt.TcpWriteBuf)
 		}
-
-		log.Println("getHandshakedUTlsConn/Dial", err)
-		return nil, ErrInternal
+		if opt.TcpReadBuf != 0 {
+			_ = rawTcpConn.SetReadBuffer(opt.TcpReadBuf)
+		}
 	}
 
-	rawTcpConn := tcpConn.(*net.TCPConn)
-	if opt.TcpWriteBuf != 0 {
-		rawTcpConn.SetWriteBuffer(opt.TcpWriteBuf)
+	tlsStart := time.Now()
+	tlsConn, err := handshakeUTls(ctx, tcpConn, handshakeOpt{
+		fingerprint:       fingerprint,
+		sni:               opt.Sni,
+		verifyCertificate: opt.VerifyCertificate,
+		timeout:           opt.TlsHandshakeTimeout,
+		keyLog:            writer,
+	})
+	if err != nil {
+		return nil, timing, classifyTlsErr(ctx, err, ErrTlsHandshakeTimeout, false, "getHandshakedUTlsConn/Handshake")
 	}
-	if opt.TcpReadBuf != 0 {
-		rawTcpConn.SetReadBuffer(opt.TcpReadBuf)
+	timing.Tls = time.Since(tlsStart)
+	return tlsConn, timing, nil
+}
+
+// CloseKeyLogs releases the TLS key logs that were opened by this process.
+func CloseKeyLogs() error {
+	resetHttpTransports()
+	keyLogMu.Lock()
+	defer keyLogMu.Unlock()
+	var err error
+	for _, writer := range keyLogFiles {
+		writer.mu.Lock()
+		err = errors.Join(err, writer.file.Close())
+		writer.mu.Unlock()
 	}
+	clear(keyLogFiles)
+	return err
+}
 
-	tlsConf := &tls.Config{
-		InsecureSkipVerify: !opt.InsecureVerify,
-		KeyLogWriter:       KeyLogWriter(),
+func (e *netErr) Error() string { return e.msg }
+
+func (c utlsNetConn) ConnectionState() stdtls.ConnectionState {
+	cs := c.uconn.ConnectionState()
+	return stdtls.ConnectionState{
+		Version:                     cs.Version,
+		HandshakeComplete:           cs.HandshakeComplete,
+		DidResume:                   cs.DidResume,
+		CipherSuite:                 cs.CipherSuite,
+		NegotiatedProtocol:          cs.NegotiatedProtocol,
+		NegotiatedProtocolIsMutual:  cs.NegotiatedProtocolIsMutual,
+		ServerName:                  cs.ServerName,
+		PeerCertificates:            cs.PeerCertificates,
+		VerifiedChains:              cs.VerifiedChains,
+		SignedCertificateTimestamps: cs.SignedCertificateTimestamps,
+		OCSPResponse:                cs.OCSPResponse,
+		TLSUnique:                   cs.TLSUnique,
 	}
+}
 
-	if opt.Sni != "" {
-		tlsConf.ServerName = opt.Sni
-	}
+func (w *syncKeyLogFile) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.file.Write(p)
+}
 
-	tlsConn := tls.UClient(tcpConn, tlsConf, tls.HelloCustom)
-
-	fingerprint := Fingerprints[cfg.Fingerprint]
+func lookupFingerprint(name string) (*tls.ClientHelloID, error) {
+	fingerprint := fingerprints[name]
 	if fingerprint == nil {
-		panic(fmt.Sprintf(`inetutil=>fingerprint / invalid value: "%s".`, cfg.Fingerprint))
+		return nil, fmt.Errorf("%w %q", ErrUnknownFingerprint, name)
 	}
-	spec, _ := tls.UTLSIdToSpec(*fingerprint)
-	if opt.ClientHelloId.Client != "" || opt.ClientHelloId.Version != "" {
-		spec, _ = tls.UTLSIdToSpec(opt.ClientHelloId)
-	}
+	return fingerprint, nil
+}
 
-	if !opt.OriginalAlpn {
-		// WARN: this change breaks fingerprint
-		// make sure that ClientHello does not contain ALPN for h2
-		setUTlsAlpn(&spec, []string{"http/1.1"})
+func handshakeUTls(ctx context.Context, tcpConn net.Conn, opt handshakeOpt) (*tls.UConn, error) {
+	tlsConf := &tls.Config{
+		InsecureSkipVerify: !opt.verifyCertificate,
+		KeyLogWriter:       opt.keyLog,
+		ServerName:         opt.sni,
+		RootCAs:            opt.rootCAs,
 	}
-	tlsConn.ApplyPreset(&spec)
-
-	if opt.TlsHandshakeTimeout != 0 {
-		tlsConn.SetDeadline(time.Now().Add(opt.TlsHandshakeTimeout))
+	tlsConn := tls.UClient(tcpConn, tlsConf, *opt.fingerprint)
+	if opt.timeout != 0 {
+		tlsConn.SetDeadline(time.Now().Add(opt.timeout))
 		defer tlsConn.SetDeadline(time.Time{})
 	}
-
-	if opt.Ctx == nil {
-		err = tlsConn.Handshake()
-	} else {
-		err = tlsConn.HandshakeContext(opt.Ctx)
-	}
-
-	if err != nil {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		tlsConn.Close()
-
-		if isTimeoutErr(err) {
-			return nil, ErrTlsHandshakeTimeout
-		}
-		if handledErr, ok := tryHandleErr(err); ok {
-			return nil, handledErr
-		}
-
-		log.Println("getHandshakedUTlsConn/Handshake", err)
-		return nil, ErrInternal
+		return nil, err
 	}
-
 	return tlsConn, nil
 }
 
-func setUTlsAlpn(spec *tls.ClientHelloSpec, protos []string) {
-	for i := range spec.Extensions {
-		if alpn, ok := spec.Extensions[i].(*tls.ALPNExtension); ok {
-			alpn.AlpnProtocols = protos
-			return
-		}
-	}
-	spec.Extensions = append(spec.Extensions, &tls.ALPNExtension{AlpnProtocols: protos})
-}
-
-// TODO: Should this be in the http.go file?
-func TlsReadHttpResponse(ctx context.Context, tlsConn *tls.UConn, br *bufio.Reader) (*http.Response, error) {
-	done := make(chan struct{})
-	defer close(done)
-	defer tlsConn.SetReadDeadline(time.Time{})
-
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = tlsConn.SetReadDeadline(time.Now())
-		case <-done:
-		}
-	}()
-
-	resp, err := http.ReadResponse(br, nil)
+func dialUTls(ctx context.Context, dialer net.Dialer, network, addr string, opt handshakeOpt) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		if isTimeoutErr(err) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, ErrTcpReadTimeout
-		}
-		if handledErr, ok := tryHandleErr(err); ok {
-			return nil, handledErr
-		}
-		log.Println("TlsReadHttpResponse", err)
-		return nil, ErrInternal
+		return nil, err
 	}
-	return resp, nil
+	tcpConn, err := dialFrom(ctx, dialer, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	opt.sni = host
+	uconn, err := handshakeUTls(ctx, tcpConn, opt)
+	if err != nil {
+		return nil, err
+	}
+	return utlsNetConn{Conn: uconn, uconn: uconn}, nil
 }
 
-func TlsWriteHttpRequest(ctx context.Context, tlsConn *tls.UConn, req *http.Request) (int64, error) {
-	done := make(chan struct{})
-	defer close(done)
-	defer tlsConn.SetWriteDeadline(time.Time{})
-
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = tlsConn.SetWriteDeadline(time.Now())
-		case <-done:
-		}
-	}()
-
-	var writeBuf bytes.Buffer
-	if err := req.Write(&writeBuf); err != nil {
-		return 0, err
+func keyLogWriter(path string) (io.Writer, error) {
+	if path == "" {
+		return nil, nil
 	}
-	n := int64(writeBuf.Len())
-
-	if _, err := tlsConn.Write(writeBuf.Bytes()); err != nil {
-		if isTimeoutErr(err) {
-			return 0, ErrTcpWriteTimeout
-		}
-		if handledErr, ok := tryHandleErr(err); ok {
-			return 0, handledErr
-		}
-		log.Println("TlsHttpRequest", err)
-		return 0, ErrInternal
+	keyLogMu.Lock()
+	defer keyLogMu.Unlock()
+	if writer := keyLogFiles[path]; writer != nil {
+		return writer, nil
 	}
-	return n, nil
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open TLS key log: %w", err)
+	}
+	writer := &syncKeyLogFile{file: file}
+	keyLogFiles[path] = writer
+	return writer, nil
 }
 
-func IsInetutilErr(err error) bool {
-	switch err {
-	case ErrTcpConnReset, ErrTcpConnTimeout, ErrTcpWriteTimeout,
-		ErrTcpReadTimeout, ErrTlsCertificateInvalid, ErrTlsHandshakeTimeout,
-		ErrTlsHandshakeFail, ErrTlsInternal, ErrTlsBadRecordMac,
-		ErrTlsInvalidKeyShare, ErrTlsWriteBrokenPipe, ErrHttpMalformedResponse,
-		ErrInternal:
-		return true
-	default:
-		return false
+func classifyTlsErr(ctx context.Context, err, timeoutErr error, checkCtxDeadline bool, op string) error {
+	if cause := context.Cause(ctx); errors.Is(cause, ErrTcpWriteTimeout) || errors.Is(cause, ErrTcpReadTimeout) {
+		return cause
 	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err()
+	}
+	if isTimeoutErr(err) || (checkCtxDeadline && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return timeoutErr
+	}
+	if known := knownErr(err); known != nil {
+		return known
+	}
+	log.Println(op, err)
+	return ErrInternal
 }
 
 func isTimeoutErr(err error) bool {
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) ||
-			errors.Is(err, os.ErrDeadlineExceeded) {
-			return true
-		} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
-			return true
-		}
-	}
-	return false
+	ne, ok := errors.AsType[net.Error](err)
+	return ok && ne.Timeout()
 }
 
-// Try to handle errors. Assume that timeouts are already handled.
-func tryHandleErr(err error) (error, bool) {
-	// yeah, it looks like shit. but there's nothing we can do about it ;(
-
-	// alert errors: https://go.dev/src/crypto/tls/alert.go
-	if strings.Contains(err.Error(), "handshake failure") {
-		return ErrTlsHandshakeFail, true
+// knownErr maps non-timeout transport and TLS errors to sentinel values.
+func knownErr(err error) error {
+	if errors.Is(err, syscall.ECONNRESET) {
+		return ErrTcpConnReset
 	}
-	if strings.Contains(err.Error(), "tls: internal error") {
-		return ErrTlsInternal, true
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return ErrTcpConnClosed
 	}
-	if strings.Contains(err.Error(), "bad record MAC") {
-		return ErrTlsBadRecordMac, true
+	if errors.Is(err, syscall.EPIPE) {
+		return ErrTlsWriteBrokenPipe
 	}
-	if strings.Contains(err.Error(), "invalid server key share") {
-		return ErrTlsInvalidKeyShare, true
-	}
-	if strings.Contains(err.Error(), "malformed HTTP") {
-		return ErrHttpMalformedResponse, true
-	}
-
 	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
-		return ErrTlsCertificateInvalid, true
+		return ErrTlsCertificateInvalid
 	}
-
-	// others
-	if strings.Contains(err.Error(), "connection reset") {
-		return ErrTcpConnReset, true
-	}
-	if strings.Contains(err.Error(), "write: broken pipe") {
-		return ErrTlsWriteBrokenPipe, true
-	}
-
-	return err, false
-}
-
-// Returns default tls dialer local address for inetutil package, considering network interface options in config.
-func tlsDefaultDialerLocalAddr() net.Addr {
-	tlsMu.Lock()
-	defer tlsMu.Unlock()
-
-	if !tlsDialerLocalAddrHandled {
-		if ifaceAddr, err := Iface4(); err == nil {
-			tlsDialerLocalAddr = &net.TCPAddr{
-				IP:   net.IP(ifaceAddr.AsSlice()),
-				Port: 0,
-			}
+	if alert, ok := errors.AsType[tls.AlertError](err); ok {
+		if mapped, ok := knownTlsAlerts[alert]; ok {
+			return mapped
 		}
-
-		log.Println("inetutil/tls", "network interface options handled", tlsDialerLocalAddr)
-		tlsDialerLocalAddrHandled = true
 	}
 
-	return tlsDialerLocalAddr
+	// Fallback for uTLS and net/http errors that do not wrap typed sentinels.
+	msg := err.Error()
+	for _, item := range knownErrSubstrings {
+		if strings.Contains(msg, item.substr) {
+			return item.err
+		}
+	}
+	return nil
 }

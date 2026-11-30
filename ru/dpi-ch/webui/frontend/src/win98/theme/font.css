@@ -1,0 +1,12 @@
+/* MS Sans Serif bitmap font. WOFF2 conversion by R95 Fonts. */
+@font-face {
+  font-family: "R95 Sans Serif 8pt";
+  src: url("./fonts/r95-sans-serif-8pt.woff2?no-inline") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: block;
+}
+
+.win98-button, .win98-desktop, .win98-table {
+  font: var(--win98-ui-font, 400 13px/16px "R95 Sans Serif 8pt", "MS Sans Serif", Arial, sans-serif);
+}

@@ -2,15 +2,17 @@ package screens
 
 import (
 	"context"
-	"errors"
 	"maps"
 	"slices"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/checkers/dns"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/checkers/fullcheck"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/checkers/whoami"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetlookup"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetutil"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/internal/checkmenu"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/tui/primitives"
 )
 
@@ -19,19 +21,21 @@ const unknownResultText = "⚠️ Unknown"
 func NewReportMenu(report *fullcheck.ReportDto, file string) *Menu {
 	menu := &Menu{header: "Results from: " + primitives.TerminalText(file)}
 	if result := report.Whoami; result != nil {
-		menu.items = append(menu.items, reportItem(whoamiTitle, func() Screen {
+		menu.items = append(menu.items, reportItem(checkmenu.WhoamiTitle, func() Screen {
 			return &whoamiModel{
 				result: whoami.Result{
-					Ip: result.Ip, Subnet: result.Subnet, Asn: result.Asn, Org: result.Org,
-					Location: result.Location, Ttlb: time.Duration(result.TtlbMs) * time.Millisecond,
+					IpInfoStrings: inetlookup.IpInfoStrings{
+						Ip: result.Ip, Subnet: result.Subnet, Asn: result.Asn, Org: result.Org, Location: result.Location,
+					},
+					Ttlb: time.Duration(result.TtlbMs) * time.Millisecond,
 				},
-				err: fullcheck.ErrorFromReason(result.Status.Reason),
+				err: fullcheck.ErrorFromStatus(result.Status),
 			}
 		}))
 	}
 	if result := report.CidrWhitelist; result != nil {
-		menu.items = append(menu.items, reportItem(cidrwhitelistTitle, func() Screen {
-			return &cidrwhitelistModel{err: fullcheck.ErrorFromReason(result.Status.Reason)}
+		menu.items = append(menu.items, reportItem(checkmenu.CidrWhitelistTitle, func() Screen {
+			return &cidrwhitelistModel{err: fullcheck.ErrorFromStatus(result.Status)}
 		}))
 	}
 	for _, name := range slices.Sorted(maps.Keys(report.Webhost)) {
@@ -40,7 +44,7 @@ func NewReportMenu(report *fullcheck.ReportDto, file string) *Menu {
 		}))
 	}
 	if report.Dns.HasResults() {
-		menu.items = append(menu.items, reportItem(dnsTitle, func() Screen { return reportDns(report.Dns) }))
+		menu.items = append(menu.items, reportItem(checkmenu.DnsTitle, func() Screen { return reportDns(report.Dns, report.Whoami) }))
 	}
 	return menu
 }
@@ -52,41 +56,79 @@ func reportItem(name string, view func() Screen) menuItem {
 }
 
 func reportWebhost(section fullcheck.WebhostDto) *webhostModel {
-	items := make([]webhostTableItem, 0, len(section.Items))
-	for _, result := range section.Items {
-		items = append(items, reportWebhostItem(result))
-	}
 	model := newWebhostModel()
-	model.applyItems(items)
+	model.applyItems(section.Items)
 	model.farmTimeout = section.FarmTimeout
+	if section.Status != nil {
+		model.err = fullcheck.ErrorFromStatus(*section.Status)
+	}
 	return model
 }
 
-func reportDns(result *fullcheck.DnsDto) *dnsModel {
+func reportDns(result *fullcheck.DnsDto, whoami *fullcheck.WhoamiDto) *dnsModel {
 	model := newDnsModel()
+	model.showSystem = result.System != nil
 	model.showProviders = result.Plain != nil || result.Doh != nil
 	model.showLeak = result.Leak != nil
-	if result.Plain != nil {
-		for name, statuses := range result.Plain.Providers {
-			verdict := model.providerVerdict(name)
-			verdict.plainVerdict = reportDnsError(statuses)
+	if result.System != nil {
+		if result.System.Status.Code != "" || result.System.Status.Reason != "" {
+			model.systemErr = fullcheck.ErrorFromStatus(result.System.Status)
+		}
+		model.systemCell = reportDnsCell(result.System.Statuses)
+	}
+	applySection := func(section *fullcheck.DnsReportDto, errDst *error, set func(*dnsVerdictModel, *dnsProviderCell)) {
+		if section == nil {
+			return
+		}
+		if section.Status.Code != "" || section.Status.Reason != "" {
+			*errDst = fullcheck.ErrorFromStatus(section.Status)
+		}
+		for name, statuses := range section.Providers {
+			verdict := model.providerRows[name]
+			set(&verdict, reportDnsCell(statuses))
 			model.providerRows[name] = verdict
 		}
 	}
-	if result.Doh != nil {
-		for name, statuses := range result.Doh.Providers {
-			verdict := model.providerVerdict(name)
-			verdict.dohVerdict = reportDnsError(statuses)
-			model.providerRows[name] = verdict
-		}
-	}
+	applySection(result.Plain, &model.plainErr, func(v *dnsVerdictModel, c *dnsProviderCell) { v.plain = c })
+	applySection(result.Doh, &model.dohErr, func(v *dnsVerdictModel, c *dnsProviderCell) { v.doh = c })
 	model.updateProviderTable()
 	if result.Leak != nil {
-		model.leakErr = fullcheck.ErrorFromReason(result.Leak.Status.Reason)
+		model.leakErr = fullcheck.ErrorFromStatus(result.Leak.Status)
+		model.leakVerdict = result.Leak.Verdict
+		if model.leakVerdict == nil && whoami != nil && (whoami.Location != "" || whoami.Asn != "") {
+			model.leakExit = &inetlookup.IpInfoStrings{
+				Ip: whoami.Ip, Subnet: whoami.Subnet, Asn: whoami.Asn, Org: whoami.Org, Location: whoami.Location,
+			}
+		}
 		model.applyLeakItems(result.Leak.Items)
 	}
 	model.focusPopulatedTable()
 	return model
+}
+
+func reportDnsCell(statuses []fullcheck.StatusDto) *dnsProviderCell {
+	cell := &dnsProviderCell{errs: reportDnsErrors(statuses)}
+	for _, status := range statuses {
+		if len(status.Details) == 0 {
+			continue
+		}
+		err := fullcheck.ErrorFromStatus(status)
+		for _, d := range status.Details {
+			cell.findings = append(cell.findings, dns.Finding{Err: err, Endpoint: d.Endpoint, Detail: d.Detail})
+		}
+	}
+	return cell
+}
+
+func reportDnsErrors(statuses []fullcheck.StatusDto) []error {
+	if len(statuses) == 0 {
+		return []error{fullcheck.ErrUnknownReason}
+	}
+	errs := make([]error, 0, len(statuses))
+	for _, status := range statuses {
+		errs = append(errs, fullcheck.ErrorFromStatus(status))
+	}
+	return dns.NormalizeErrors(errs...)
 }
 
 func resultErrorText(err error, fallback string) string {
@@ -96,35 +138,30 @@ func resultErrorText(err error, fallback string) string {
 	return fallback
 }
 
-func reportWebhostItem(item fullcheck.WebhostItemDto) webhostTableItem {
-	r := webhostTableItem{
-		group: item.Group,
-		info: inetlookup.IpInfoStrings{
-			Ip: item.IP, Subnet: item.Prefix, Asn: item.AS, Org: item.Org, Location: item.Location,
-		},
-		alive:      fullcheck.ErrorFromReason(item.Alive.Reason),
-		tcp1620:    fullcheck.ErrorFromReason(item.Tcp1620.Reason),
-		siberian:   fullcheck.ErrorFromReason(item.Siberian.Reason),
-		tlsVersion: " — ",
-		txKbps:     item.BurstTxKbps,
-		rxKbps:     item.BurstRxKbps,
+func formatLocationFlag(raw string) string {
+	loc := primitives.TerminalText(raw)
+	if loc == "" {
+		return ""
 	}
-	if item.Tls != nil {
-		r.tlsVersion, r.san, r.cn = item.Tls.V, item.Tls.San, item.Tls.Cn
+	if flag := primitives.CountryIsoToFlagEmoji(loc); flag != "" {
+		return flag + " " + loc
 	}
-	return r
+	return loc
 }
 
-func reportDnsError(statuses []fullcheck.StatusDto) error {
-	switch len(statuses) {
-	case 0:
-		return fullcheck.ErrUnknownReason
-	case 1:
-		return fullcheck.ErrorFromReason(statuses[0].Reason)
+func formatResultIp(ip string, kind inetutil.IpKind) string {
+	switch kind {
+	case inetutil.IpLoopback:
+		return ip + primitives.DotChar + "Loopback"
+	case inetutil.IpPrivate:
+		return ip + primitives.DotChar + "Private network"
+	case inetutil.IpLinkLocal:
+		return ip + primitives.DotChar + "Link-local"
+	case inetutil.IpShared:
+		return ip + primitives.DotChar + "Shared address (CGNAT)"
+	case inetutil.IpUnspecified:
+		return ip + primitives.DotChar + "Unspecified"
+	default:
+		return ip
 	}
-	errs := make([]error, 0, len(statuses))
-	for _, status := range statuses {
-		errs = append(errs, fullcheck.ErrorFromReason(status.Reason))
-	}
-	return errors.Join(errs...)
 }

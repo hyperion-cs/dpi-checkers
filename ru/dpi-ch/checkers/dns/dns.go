@@ -1,79 +1,25 @@
 package dns
 
 import (
-	"bufio"
-	"bytes"
+	"cmp"
 	"context"
 	"errors"
-	"io"
-	"log"
+	"fmt"
 	"net"
-	"strings"
-
-	rand "math/rand/v2"
-	"net/http"
 	"net/netip"
-
-	"golang.org/x/net/dns/dnsmessage"
+	"slices"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/config"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetlookup"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetutil"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/subnetfilter"
+	"go4.org/netipx"
 )
 
-type plainProvider struct {
-	Addrs  []string // ip:port (udp)
-	Filter string   // subnetfilter for provider hijacking check
-}
-
-type dohProvider struct {
-	Hosts  []string // RFC 8484: DoH + /dns-query + wire format
-	Filter string   // subnetfilter for DoH bootstrap spoofing check
-}
-
-type target struct {
-	Hostname string // target for receiving an A record
-	Filter   string // subnetfilter for response spoofing check (relevant for plain mode)
-}
-
-type plainAnswer struct {
-	Target       target
-	ResolverAddr string // ip:port (udp)
-	Items        []netip.Addr
-	Err          error
-}
-
-type dohAnswer struct {
-	Target           target
-	ResolverHostname string
-	Items            []dohAnswerItem
-	BootstrapErr     error
-}
-
-type dohAnswerItem struct {
-	ResolverIp netip.Addr
-	Err        error
-}
-
-type Verdict struct {
-	Provider string
-	Verdict  error
-}
-
-type LeakResult struct {
-	Items []inetlookup.IpInfoStrings
-	Err   error
-}
-
-type leakAnswer struct {
-	Addrs []netip.Addr
-	Err   error
-}
-
 var (
-	// There may also be network errors
-	ErrSkip                 = errors.New("dns: skip")
 	ErrProviderHijacking    = errors.New("dns: provider hijacking")
 	ErrResolveSpoofing      = errors.New("dns: response spoofing")
 	ErrNxdomainSpoofing     = errors.New("dns: nxdomain spoofing")
@@ -81,421 +27,320 @@ var (
 	ErrDohBootstrapEmpty    = errors.New("dns: doh bootstrap empty")
 	ErrDohInsecure          = errors.New("dns: doh insecure")
 	ErrDohNon2xxResp        = errors.New("dns: doh non-2xx response")
+	ErrProbesIncomplete     = errors.New("dns: not all probes ran")
 	ErrProviderTimeout      = errors.New("dns: provider timeout")
+	ErrLeakPossible         = errors.New("dns: possible DNS leak")
+	ErrLeakPossiblePartial  = errors.New("dns: possible DNS leak (partial)")
+	ErrLeakIspRu            = errors.New("dns: ISP DNS (RU)")
+	ErrLeakIspRuMixed       = errors.New("dns: ISP DNS (RU, mixed)")
+	ErrLeakMixed            = errors.New("dns: mixed DNS (RU / non-RU)")
+	ErrLeakRu               = errors.New("dns: RU DNS")
+	ErrLeakNonRu            = errors.New("dns: non-RU DNS")
+
+	dnsErrors = []error{
+		// In descending order of importance
+		ErrProviderHijacking,
+		ErrResolveSpoofing,
+		ErrNxdomainSpoofing,
+		ErrDohBootstrapSpoofing,
+		ErrDohInsecure,
+		ErrProviderTimeout,
+		inetlookup.ErrUnavailable,
+		ErrDohBootstrapEmpty,
+		ErrDohNon2xxResp,
+	}
 )
 
-var dnsErrors = []error{
-	// In descending order of importance
-	ErrProviderHijacking,
-	ErrResolveSpoofing,
-	ErrNxdomainSpoofing,
-	ErrDohBootstrapSpoofing,
-	ErrDohBootstrapEmpty,
-	ErrDohInsecure,
-	ErrDohNon2xxResp,
-	ErrProviderTimeout,
-	ErrSkip,
+// Plan fixes the DNS work for a run. Its zero value has no work.
+type Plan struct {
+	cfg         config.Config
+	checkSystem bool
+	plain, doh  []int
+	filters     *sync.Map
+	resolveHost func(context.Context, string) ([]net.IP, error)
+	lookupExit  func(context.Context) (*inetlookup.IpInfoStrings, error)
+	dohPort     int
 }
 
-func Errors(err error) []error {
-	out := []error{}
-	for _, x := range dnsErrors {
-		if errors.Is(err, x) {
-			out = append(out, x)
+// Finding records one probe error along with the endpoint that produced it
+// (empty for provider-wide failures) and optional context.
+type Finding struct {
+	Err      error
+	Endpoint string
+	Detail   string
+}
+
+// ProviderResult contains the distinct errors from all probes for one provider
+// plus per-endpoint findings for detailed views and reports.
+type ProviderResult struct {
+	Provider string
+	Errs     []error
+	Findings []Finding
+}
+
+// Prepare selects the work from the current DNS configuration without starting probes.
+func Prepare() Plan {
+	p := Plan{
+		cfg:         *config.Get(),
+		filters:     &sync.Map{},
+		resolveHost: inetutil.ResolveHost,
+		lookupExit:  defaultLookupExit,
+	}
+	dnsCfg := &p.cfg.Checkers.Dns
+	resolve := &dnsCfg.Resolve
+	dnsCfg.Leak.Times = max(0, dnsCfg.Leak.Times)
+	hasTargets := len(resolve.Targets) > 0
+	p.checkSystem = resolve.CheckSystem && hasTargets
+	for i, provider := range resolve.Providers {
+		hasWhoami := resolve.Whoami.Host != "" && provider.Plain.Filter != ""
+		if len(provider.Plain.Hosts) > 0 && (hasTargets || hasWhoami) {
+			p.plain = append(p.plain, i)
+		}
+		if len(provider.DoH.Hosts) > 0 && hasTargets {
+			p.doh = append(p.doh, i)
+		}
+	}
+	return p
+}
+
+// NormalizeErrors unwraps, deduplicates, and prioritizes errors reconstructed from a report.
+func NormalizeErrors(errs ...error) []error {
+	var out []error
+	for _, err := range errs {
+		out = appendError(out, err)
+	}
+	return distinctErrors(out)
+}
+
+// OnlyHttpStatus reports whether the resolver was reachable but returned an unexpected HTTP status.
+func OnlyHttpStatus(errs []error) bool {
+	return len(errs) == 1 && errors.Is(errs[0], ErrDohNon2xxResp)
+}
+
+func (p Plan) CheckSystem() bool      { return p.checkSystem }
+func (p Plan) PlainProviders() []string { return p.providerNames(p.plain) }
+func (p Plan) DohProviders() []string   { return p.providerNames(p.doh) }
+func (p Plan) LeakAttempts() int        { return p.cfg.Checkers.Dns.Leak.Times }
+
+func (p Plan) providerNames(indices []int) []string {
+	names := make([]string, 0, len(indices))
+	for _, i := range indices {
+		names = append(names, p.cfg.Checkers.Dns.Resolve.Providers[i].Name)
+	}
+	return names
+}
+
+func (p Plan) matchFilter(ctx context.Context, sf *subnetfilter.Compiler, ips []netip.Addr, filter string) (bool, error) {
+	if filter == "" {
+		return !hasNonPublicIp(ips), nil
+	}
+	if p.filters != nil {
+		if cached, ok := p.filters.Load(filter); ok {
+			return !hasNonPublicIp(ips) && ipsetContainsAll(cached.(*netipx.IPSet), ips), nil
+		}
+	}
+
+	compiled, err := sf.Compile(filter)
+	if err != nil {
+		return false, err
+	}
+	ipset, err := compiled.Run(ctx)
+	if err != nil {
+		return false, err
+	}
+	if p.filters != nil && !compiled.UsesHost() && ctx.Err() == nil {
+		p.filters.Store(filter, ipset)
+	}
+	return !hasNonPublicIp(ips) && ipsetContainsAll(ipset, ips), nil
+}
+
+func withQueryTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return ctx, func() {}
+	}
+	deadline := time.Now().Add(timeout)
+	if parentDeadline, ok := ctx.Deadline(); ok && !parentDeadline.After(deadline) {
+		return ctx, func() {}
+	}
+	return context.WithDeadline(ctx, deadline)
+}
+
+func withProviderTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout > 0 {
+		return context.WithTimeoutCause(ctx, timeout, ErrProviderTimeout)
+	}
+	return context.WithCancel(ctx)
+}
+
+func ipv4Addrs(ips []net.IP) []netip.Addr {
+	out := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		if v4 := ip.To4(); v4 != nil {
+			out = append(out, netip.AddrFrom4([4]byte(v4)))
 		}
 	}
 	return out
 }
 
-// Resolve in DoH mode + spoofing check.
-func dohMatrix(ctx context.Context, dohProvider dohProvider, targets []target) []dohAnswer {
-	res := []dohAnswer{}
-
-	bootstraps := map[string][]netip.Addr{}
-	bootstrapErrs := map[string]error{}
-	for _, host := range dohProvider.Hosts {
-		if err := ctx.Err(); err != nil {
-			bootstrapErrs[host] = err
-			continue
-		}
-		bootstraps[host], bootstrapErrs[host] = dohBootstrap(ctx, host, dohProvider.Filter)
-	}
-
-	for _, target := range targets {
-		for _, host := range dohProvider.Hosts {
-			ans := dohAnswer{Target: target, ResolverHostname: host, Items: []dohAnswerItem{}}
-
-			if err := bootstrapErrs[host]; err != nil {
-				ans.BootstrapErr = err
-			} else {
-				for _, ip := range bootstraps[host] {
-					if ctx.Err() != nil {
-						break
-					}
-					ans.Items = append(ans.Items, dohRaw(ctx, target, inetutil.TlsConnOpt{
-						Ip: ip, Port: 443, Sni: host, InsecureVerify: true,
-					}))
-				}
-			}
-
-			res = append(res, ans)
-		}
-	}
-
-	return res
+func hasNonPublicIp(ips []netip.Addr) bool {
+	return slices.ContainsFunc(ips, inetutil.IsNonPublicIp)
 }
 
-// The DoH host is resolved via the system resolver: that is the path a real client
-// takes, so an A record spoofed on the way is exactly what has to be caught here.
-func dohBootstrap(ctx context.Context, host, filter string) ([]netip.Addr, error) {
-	cfg := config.Get().Checkers.Dns.Resolve
-
-	ctx, cancel := context.WithTimeout(ctx, cfg.PlainOpt.QueryTimeout)
-	defer cancel()
-
-	raw, err := inetlookup.LookupIpViaDefault(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-
-	ips := make([]netip.Addr, 0, len(raw))
-	for _, ip := range raw {
-		x := netip.MustParseAddr(ip.String())
-		if x.Is4() {
-			ips = append(ips, x)
-		}
-	}
-
-	if len(ips) == 0 {
-		return nil, ErrDohBootstrapEmpty
-	}
-
-	if filter == "" {
-		return ips, nil
-	}
-
-	orig, err := subnetfilterMatchAll(ctx, ips, filter)
-	if err != nil {
-		return nil, err
-	}
-	if !orig {
-		log.Println("dnsDohBootstrap", "bootstrap spoofing", host, ips)
-		return nil, ErrDohBootstrapSpoofing
-	}
-
-	return ips, nil
-}
-
-func dohRaw(ctx context.Context, target target, tlsConnOpt inetutil.TlsConnOpt) dohAnswerItem {
-	cfg := config.Get().Checkers.Dns.Resolve
-	res := dohAnswerItem{ResolverIp: tlsConnOpt.Ip}
-
-	innerCtx, cancel := context.WithTimeout(ctx, cfg.DohOpt.QueryTimeout)
-	defer cancel()
-
-	tlsConnOpt.Ctx = innerCtx
-
-	tlsConn, err := inetutil.GetHandshakedUTlsConn(tlsConnOpt)
-	if err != nil {
-		res.Err = err
-		if err == inetutil.ErrTlsCertificateInvalid {
-			res.Err = ErrDohInsecure
-		}
-
-		return res
-	}
-	defer tlsConn.Close()
-	stopClose := context.AfterFunc(innerCtx, func() { tlsConn.Close() })
-	defer stopClose()
-
-	preparedA, err := prepareA(target.Hostname)
-	if err != nil {
-		res.Err = err
-		return res
-	}
-
-	req, err := http.NewRequest("POST", "https://"+tlsConnOpt.Sni+cfg.DohOpt.Path, bytes.NewReader(preparedA))
-	if err != nil {
-		res.Err = err
-		return res
-	}
-	req.Close = true // TODO: it is better to keep one connection open to each resolver
-	req.Header.Set("Content-Type", "application/dns-message")
-
-	inetutil.SetHeaders(&req.Header, cfg.DohOpt.HttpStaticHeaders)
-
-	if _, err := inetutil.TlsWriteHttpRequest(innerCtx, tlsConn, req); err != nil {
-		res.Err = err
-		return res
-	}
-
-	resp, err := inetutil.TlsReadHttpResponse(innerCtx, tlsConn, bufio.NewReader(tlsConn))
-	if err != nil {
-		res.Err = err
-		return res
-	}
-	defer resp.Body.Close()
-	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-		res.Err = err
-		if errors.Is(innerCtx.Err(), context.DeadlineExceeded) {
-			res.Err = inetutil.ErrTcpReadTimeout
-		}
-		return res
-	}
-	if err := innerCtx.Err(); err != nil {
-		res.Err = err
-		return res
-	}
-
-	if resp.StatusCode != 200 {
-		res.Err = ErrDohNon2xxResp
-	}
-
-	return res
-}
-
-func verdict(errs []error) error {
-	found := []error{}
-
-	for _, sentinel := range dnsErrors {
-		for _, err := range errs {
-			if errors.Is(err, sentinel) {
-				found = append(found, sentinel)
-				break
-			}
-		}
-	}
-
-	if len(found) > 0 {
-		return errors.Join(found...)
-	}
-
-	for _, err := range errs {
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func plainVerdict(matrix []plainAnswer, hijacking error) error {
-	errs := make([]error, 0, len(matrix)+1)
-	for _, m := range matrix {
-		errs = append(errs, m.Err)
-	}
-	errs = append(errs, hijacking)
-
-	err := verdict(errs)
-	if err != nil {
-		log.Println("dnsPlainVerdict", matrix)
-	}
-	return err
-}
-
-func dohVerdict(matrix []dohAnswer) error {
-	errs := []error{}
-	for _, m := range matrix {
-		errs = append(errs, m.BootstrapErr)
-		for _, item := range m.Items {
-			errs = append(errs, item.Err)
-		}
-	}
-
-	err := verdict(errs)
-	if err != nil {
-		log.Println("dnsDohVerdict", matrix)
-	}
-	return err
-}
-
-// Resolve in plain mode + spoofing check.
-func plainMatrix(ctx context.Context, provider plainProvider, targets []target) []plainAnswer {
-	res := []plainAnswer{}
-
-	for _, target := range targets {
-		for _, addr := range provider.Addrs {
-			if ctx.Err() != nil {
-				return res
-			}
-			item := plainAnswer{Target: target, ResolverAddr: addr}
-
-			func() {
-				ips, err := plainA(ctx, addr, target.Hostname)
-
-				if err != nil {
-					if dnsErr, ok := errors.AsType[*net.DNSError](err); ok {
-						if dnsErr.IsNotFound {
-							item.Err = errors.Join(item.Err, ErrNxdomainSpoofing)
-							return
-						}
-					}
-
-					if item.Err == nil {
-						item.Err = err
-					}
-					return
-				}
-
-				orig, err := subnetfilterMatchAll(ctx, ips, target.Filter)
-				if err != nil {
-					if item.Err == nil {
-						item.Err = err
-					}
-					return
-				}
-
-				item.Items = ips
-				if !orig {
-					item.Err = errors.Join(item.Err, ErrResolveSpoofing)
-					log.Println("dnsPlainMatrix", "response spoofing", item)
-				}
-			}()
-
-			res = append(res, item)
-		}
-	}
-
-	return res
-}
-
-// Whoami-based hijacking check (plain mode only)
-func plainHijacking(ctx context.Context, provider plainProvider) error {
-	cfg := config.Get().Checkers.Dns.Resolve
-	if cfg.Whoami.Host == "" || provider.Filter == "" {
-		return nil
-	}
-
-	probe := target{Hostname: cfg.Whoami.Host, Filter: provider.Filter}
-	for _, ans := range plainMatrix(ctx, provider, []target{probe}) {
-		if errors.Is(ans.Err, ErrResolveSpoofing) {
-			log.Println("dnsPlainHijacking", "provider hijacking", ans)
-			return ErrProviderHijacking
-		}
-	}
-
-	return ctx.Err()
-}
-
-// DNS servers that are actually used. The answer may not be comprehensive.
-func leakSingle(ctx context.Context) leakAnswer {
-	cfg := config.Get().Checkers.Dns
-
-	ctx, cancel := context.WithTimeout(ctx, cfg.Leak.Timeout)
-	defer cancel()
-
-	url := "https://" + randString(cfg.Leak.LabelAlpha, cfg.Leak.LabelLen) + "." + cfg.Leak.ParentDomain
-	var respRaw map[string][]string
-	if err := inetutil.GetAndUnmarshal(ctx, url, &respRaw, true, true); err != nil {
-		return leakAnswer{nil, err}
-	}
-
-	out := make([]netip.Addr, 0, len(respRaw))
-	for k := range respRaw {
-		out = append(out, netip.MustParseAddr(k))
-	}
-	return leakAnswer{out, nil}
-}
-
-func leakWithIpInfo(ctx context.Context) LeakResult {
-	leak := leakSingle(ctx)
-	if leak.Err != nil {
-		log.Println("dnsLeakSingle", leak.Err)
-		return LeakResult{Err: leak.Err}
-	}
-
-	il := inetlookup.Default()
-	items := []inetlookup.IpInfoStrings{}
-	for _, ip := range leak.Addrs {
-		info := il.IpInfo(ip)
-		items = append(items, inetlookup.IpInfoAsStrings(info))
-	}
-
-	return LeakResult{Items: items}
-}
-
-// Checks if subfilter matches specified ip addresses.
-func subnetfilterMatchAll(ctx context.Context, ips []netip.Addr, filter string) (bool, error) {
-	sf := subnetfilter.Default()
-	compiled, err := sf.CompileFilter(filter)
-	if err != nil {
-		return false, err
-	}
-
-	ipset, err := sf.RunFilter(ctx, compiled)
-	if err != nil {
-		return false, err
-	}
-
+func ipsetContainsAll(ipset *netipx.IPSet, ips []netip.Addr) bool {
 	for _, ip := range ips {
 		if !ipset.Contains(ip) {
-			return false, nil
+			return false
 		}
 	}
-
-	return true, nil
+	return true
 }
 
-func prepareA(target string) ([]byte, error) {
-	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
-		RecursionDesired: true,
-	})
-	b.EnableCompression()
-
-	err := b.StartQuestions()
-	if err != nil {
-		return nil, err
-	}
-
-	if !strings.HasSuffix(target, ".") {
-		target = target + "."
-	}
-
-	err = b.Question(dnsmessage.Question{
-		Name:  dnsmessage.MustNewName(target),
-		Type:  dnsmessage.TypeA,
-		Class: dnsmessage.ClassINET,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return b.Finish()
-}
-
-// Resolves A records for the specified hostname using the specified DNS server.
-func plainA(ctx context.Context, addr, target string) ([]netip.Addr, error) {
-	cfg := config.Get().Checkers.Dns.Resolve
-	ctx, cancel := context.WithTimeout(ctx, cfg.PlainOpt.QueryTimeout)
-	defer cancel()
-
-	resolver := &net.Resolver{
-		PreferGo: true,
-		Dial: func(_ctx context.Context, _network, _ string) (net.Conn, error) {
-			d := &net.Dialer{}
-			return d.DialContext(_ctx, _network, addr)
-		},
-	}
-
-	ips, err := resolver.LookupIPAddr(ctx, target)
-	if err != nil {
-		return nil, err
-	}
-
-	out := make([]netip.Addr, 0, len(ips))
-	for _, ip := range ips {
-		x := netip.MustParseAddr(ip.String())
-		if x.Is4() {
-			out = append(out, x)
+func normalizeDnsErr(err error) error {
+	for _, known := range dnsErrors {
+		if errors.Is(err, known) {
+			return known
 		}
 	}
-	return out, nil
+	return err
 }
 
-func randString(alpha string, n int) string {
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = alpha[rand.IntN(len(alpha))]
+func appendError(errs []error, err error) []error {
+	if err == nil {
+		return errs
 	}
-	return string(b)
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		if group, ok := cause.(interface{ Unwrap() []error }); ok {
+			for _, child := range group.Unwrap() {
+				errs = appendError(errs, child)
+			}
+			return errs
+		}
+	}
+	return append(errs, normalizeDnsErr(err))
+}
+
+func finishProvider(pctx context.Context, findings []Finding) ([]error, []Finding) {
+	if errors.Is(context.Cause(pctx), ErrProviderTimeout) {
+		findings = append(findings, Finding{Err: ErrProviderTimeout})
+	}
+	type findingGroup struct {
+		base    Finding
+		details []string
+	}
+	var errs []error
+	var groups []findingGroup
+	for _, f := range findings {
+		if f.Err == nil {
+			continue
+		}
+		f.Err = normalizeDnsErr(f.Err)
+		if errors.Is(f.Err, inetlookup.ErrUnavailable) {
+			f.Endpoint, f.Detail = "", ""
+		} else if errors.Is(f.Err, inetutil.ErrLocalInterface) {
+			f.Endpoint = ""
+		}
+		errs = appendError(errs, f.Err)
+		idx := slices.IndexFunc(groups, func(g findingGroup) bool {
+			return sameError(g.base.Err, f.Err) && g.base.Endpoint == f.Endpoint
+		})
+		if idx < 0 {
+			idx = len(groups)
+			groups = append(groups, findingGroup{base: Finding{Err: f.Err, Endpoint: f.Endpoint}})
+		}
+		if f.Detail != "" && !slices.Contains(groups[idx].details, f.Detail) {
+			groups[idx].details = append(groups[idx].details, f.Detail)
+		}
+	}
+	slices.SortStableFunc(groups, func(a, b findingGroup) int {
+		return cmp.Compare(errorPriority(a.base.Err), errorPriority(b.base.Err))
+	})
+	merged := make([]Finding, len(groups))
+	for i, g := range groups {
+		g.base.Detail = strings.Join(g.details, ", ")
+		merged[i] = g.base
+	}
+	return distinctErrors(errs), merged
+}
+
+func sameError(a, b error) bool {
+	return errors.Is(a, b) || errors.Is(b, a) || a.Error() == b.Error()
+}
+
+func lookupIpDetail(ctx context.Context, ips []netip.Addr) string {
+	if len(ips) == 0 || ctx.Err() != nil {
+		return ""
+	}
+	sorted := slices.Clone(ips)
+	slices.SortFunc(sorted, netip.Addr.Compare)
+	infos, _ := inetlookup.Default().IpInfo(ctx, sorted...)
+	return formatIpInfos(infos)
+}
+
+func formatIpInfos(infos []inetlookup.IpInfo) string {
+	type group struct {
+		label string
+		ips   []string
+	}
+	var groups []group
+	byLabel := make(map[string]int)
+	for _, info := range infos {
+		if !info.Ip.IsValid() {
+			continue
+		}
+		s := inetlookup.IpInfoAsStrings(info)
+		label := string(s.IpKind)
+		if s.Asn != "" && s.Org != "" {
+			label = s.Asn + "; " + s.Org
+		} else if meta := cmp.Or(s.Asn, s.Org); meta != "" {
+			label = meta
+		}
+		key := cmp.Or(label, "ip:"+s.Ip)
+		idx, ok := byLabel[key]
+		if !ok {
+			idx = len(groups)
+			byLabel[key] = idx
+			groups = append(groups, group{label: label})
+		}
+		if !slices.Contains(groups[idx].ips, s.Ip) {
+			groups[idx].ips = append(groups[idx].ips, s.Ip)
+		}
+	}
+	if len(groups) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(groups))
+	for _, g := range groups {
+		if g.label == "" {
+			parts = append(parts, g.ips...)
+		} else {
+			parts = append(parts, fmt.Sprintf("%s (%s)", strings.Join(g.ips, ", "), g.label))
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+func errorPriority(err error) int {
+	timeoutIdx := slices.Index(dnsErrors, ErrProviderTimeout)
+	if i := slices.Index(dnsErrors, err); i >= 0 {
+		if i <= timeoutIdx { // ErrProviderHijacking..ErrProviderTimeout
+			return i
+		}
+		return i + 1 // reserve slot for known transport failures
+	}
+	if inetutil.IsKnownErr(err) && !errors.Is(err, inetutil.ErrLocalInterface) {
+		return timeoutIdx + 1
+	}
+	return len(dnsErrors) + 1
+}
+
+func distinctErrors(errs []error) []error {
+	slices.SortStableFunc(errs, func(a, b error) int { return cmp.Compare(errorPriority(a), errorPriority(b)) })
+	unique := errs[:0]
+	for _, err := range errs {
+		if !slices.ContainsFunc(unique, func(prior error) bool { return sameError(prior, err) }) {
+			unique = append(unique, err)
+		}
+	}
+	clear(errs[len(unique):])
+	return unique
 }

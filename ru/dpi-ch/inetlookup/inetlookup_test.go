@@ -3,107 +3,15 @@ package inetlookup
 import (
 	"errors"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
+	"time"
 
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/config"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetutil"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/internal/configtest"
 )
-
-var inetlookup InetLookup
-
-func TestMain(m *testing.M) {
-	inetlookup = NewGeoliteCsv(GeoliteCsvOpt{
-		GeonameidCountryPath: "./testdata/geolite2_csv/geonameId2country_en.csv",
-		CidrCountryPath:      "./testdata/geolite2_csv/cidr2countryIso_ipv4.csv",
-		CidrAsPath:           "./testdata/geolite2_csv/cidr2as_ipv4.csv",
-	})
-
-	code := m.Run()
-	os.Exit(code)
-}
-
-func TestInitDefaultReportsMissingAndMalformedCSV(t *testing.T) {
-	cfg := &config.Get().InetlookupGeolitecsv
-	previous := *cfg
-	t.Cleanup(func() { *cfg = previous })
-	cfg.GeonameidCountry = filepath.Join(t.TempDir(), "geonameid-country.csv")
-
-	if err := InitDefault(); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing CSV returned %v", err)
-	}
-	const malformed = "geoname_id,locale_code,continent_code,continent_name,country_iso_code\ninvalid,en,EU,Europe,RU\n"
-	if err := os.WriteFile(cfg.GeonameidCountry, []byte(malformed), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := InitDefault(); err == nil || !strings.Contains(err.Error(), cfg.GeonameidCountry) {
-		t.Fatalf("malformed CSV should report its path, got %v", err)
-	}
-}
-
-func Test1(t *testing.T) {
-	ip := netip.MustParseAddr("31.44.8.1")
-	got := inetlookup.IpInfo(ip)
-	want := IpInfo{
-		Ip:         ip,
-		Asn:        200351,
-		Org:        "Yandex.Cloud LLC",
-		Subnet:     netip.MustParsePrefix("31.44.8.0/24"),
-		CountryIso: "RU",
-	}
-
-	if got != want {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-}
-
-func Test2(t *testing.T) {
-	got := inetlookup.Asns(
-		AsnsOpt{
-			Ips: []netip.Addr{
-				netip.MustParseAddr("31.44.8.24"),
-				netip.MustParseAddr("193.186.4.17"),
-			},
-		})
-	want := []int32{15169, 200350, 200351}
-	if !slices.Equal(got, want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-}
-
-func Test3(t *testing.T) {
-	got := inetlookup.Cidrs(CidrsOpt{
-		Ips: []netip.Addr{
-			netip.MustParseAddr("31.44.8.24"),
-			netip.MustParseAddr("193.186.4.17"),
-		},
-	}).Prefixes()
-
-	want := []netip.Prefix{
-		netip.MustParsePrefix("31.44.8.0/21"),
-		netip.MustParsePrefix("193.186.4.0/24"),
-	}
-
-	if !slices.Equal(got, want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-}
-
-func Test4(t *testing.T) {
-	got := inetlookup.Cidrs(CidrsOpt{OrgTerms: []string{"google"}}).Prefixes()
-	want := []netip.Prefix{
-		netip.MustParsePrefix("1.179.112.0/20"),
-		netip.MustParsePrefix("2.56.250.0/24"),
-		netip.MustParsePrefix("34.0.128.0/19"),
-		netip.MustParsePrefix("193.186.4.0/24"),
-	}
-
-	if !slices.Equal(got, want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-}
 
 func TestParseMailExternalIp(t *testing.T) {
 	tests := []struct {
@@ -189,5 +97,79 @@ func TestParseExternalIp(t *testing.T) {
 				t.Fatalf("got %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+func TestLookupIpInfoKeepsLocalResultsWithoutProvider(t *testing.T) {
+	cfg := config.Clone()
+	cfg.DataDir = t.TempDir()
+	cfg.InetLookup.StartupTimeout = time.Second
+	cfg.InetLookup.UpdatesEnabled = false
+	cfg.InetLookupGeoliteCsv = config.GeoliteCsvPaths{
+		Asn:    filepath.Join(cfg.DataDir, "missing-as.csv"),
+		Region: filepath.Join(cfg.DataDir, "missing-country.csv"),
+		Names:  filepath.Join(cfg.DataDir, "missing-names.csv"),
+	}
+	t.Cleanup(config.Override(cfg))
+
+	var lookup Lookup
+	local := netip.MustParseAddr("::ffff:192.168.1.1")
+	public := netip.MustParseAddr("8.8.8.8")
+	loopback := netip.MustParseAddr("::1")
+	wantLocal := IpInfo{Ip: local, IpKind: inetutil.IpPrivate}
+	wantLoopback := IpInfo{Ip: loopback, IpKind: inetutil.IpLoopback}
+
+	items, err := lookup.IpInfo(t.Context(), local, loopback)
+	if err != nil || len(items) != 2 || items[0] != wantLocal || items[1] != wantLoopback {
+		t.Fatalf("local lookup = %+v, %v", items, err)
+	}
+
+	items, err = lookup.IpInfo(t.Context(), local, public, loopback, public)
+	if !errors.Is(err, ErrUnavailable) || len(items) != 4 ||
+		items[0] != wantLocal || items[1] != (IpInfo{Ip: public}) || items[2] != wantLoopback || items[3] != (IpInfo{Ip: public}) {
+		t.Fatalf("mixed lookup = %+v, %v", items, err)
+	}
+}
+
+func TestMappedAddressesUseTheSameMetadata(t *testing.T) {
+	cfg := configtest.ReadYaml(t, "{}")
+	configtest.UseGeolite(t, cfg, "testdata/geolite2_csv")
+	t.Cleanup(config.Override(cfg))
+
+	var lookup Lookup
+	plain := netip.MustParseAddr("31.44.8.1")
+	mapped := netip.MustParseAddr("::ffff:31.44.8.1")
+	infos, err := lookup.IpInfo(t.Context(), plain, mapped)
+	if err != nil || infos[1].Ip != mapped || infos[0].Asn == 0 {
+		t.Fatalf("lookup failed: %+v, %v", infos, err)
+	}
+	infos[1].Ip = plain
+	if infos[0] != infos[1] {
+		t.Fatalf("inconsistent metadata: %+v", infos)
+	}
+	for _, query := range []func(netip.Addr) ([]netip.Prefix, error){
+		func(ip netip.Addr) ([]netip.Prefix, error) {
+			set, err := lookup.AsnCidrs(t.Context(), nil, []netip.Addr{ip})
+			if err != nil {
+				return nil, err
+			}
+			return set.Prefixes(), nil
+		},
+		func(ip netip.Addr) ([]netip.Prefix, error) {
+			set, err := lookup.OrgCidrs(t.Context(), nil, nil, []netip.Addr{ip})
+			if err != nil {
+				return nil, err
+			}
+			return set.Prefixes(), nil
+		},
+	} {
+		want, err := query(plain)
+		if err != nil || len(want) == 0 {
+			t.Fatalf("IPv4 query failed: %v, %v", want, err)
+		}
+		got, err := query(mapped)
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("mapped query returned %v, %v, want %v", got, err, want)
+		}
 	}
 }

@@ -1,24 +1,28 @@
 package webhost
 
 import (
-	"bufio"
-	"bytes"
+	"cmp"
 	"context"
-	"crypto/rand"
+	"crypto/x509"
 	"errors"
-	"fmt"
-	"io"
-	"log"
 	"net/http"
 	"net/netip"
+	"strings"
 	"time"
 
-	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/config"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetlookup"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetutil"
-	"golang.org/x/sync/errgroup"
 
 	tls "github.com/refraction-networking/utls"
+)
+
+const (
+	Clear Outcome = iota
+	CustomHttp
+	Detected
+	Unsupported
+	Skipped
+	Failed
 )
 
 const (
@@ -26,351 +30,307 @@ const (
 	randomHostnameLen      = 12
 )
 
-type SingleOpt struct {
-	Ctx            context.Context
-	Ip             netip.Addr
-	Port           int
-	Sni            string
-	Host           string
-	Tcp1620skip    bool
-	SiberianSkip   bool
-	RandomHostname bool
+var (
+	// Exact wire text kept for UI and v1 reports.
+	ErrBlockedBySni = errors.New("tls: blocked by sni")
+	ErrSkip         = errors.New("webhost: skip")
+	ErrDnsNotFound  = errors.New("webhost: dns not found (NXDOMAIN)")
+	ErrDnsLocalAddr = errors.New("webhost: dns local IP")
+	ErrDnsNoAddr    = errors.New("webhost: dns no IPv4 address")
+
+	// Well-known comparison SNIs used when the target handshake fails cleanly over TCP
+	// to distinguish SNI-based blocking from general IP/port unreachability.
+	sniFallbackProbes = []string{"cf.com", "google.com"}
+)
+
+type Outcome uint8
+
+// ResolveDetail records the factual DNS outcome for one host() lookup
+// when a target could not be resolved to any IPv4 address.
+type ResolveDetail struct {
+	Host   string
+	Detail string
 }
 
-type Tls struct {
-	V   uint16
-	San []string
-	Cn  string
+type HttpInfo struct {
+	Proto    string `json:",omitempty" yaml:",omitempty"`
+	Status   int    `json:",omitempty" yaml:",omitempty"`
+	Server   string `json:",omitempty" yaml:",omitempty"`
+	Location string `json:",omitempty" yaml:",omitempty"`
+	AltSvc   string `json:",omitempty" yaml:",omitempty"`
 }
 
 type SingleResult struct {
-	IpInfo   inetlookup.IpInfo
-	Port     int
-	Tls      *Tls
-	Sni      string
-	Host     string
-	Alive    error
-	Tcp1620  error
-	Siberian error
+	IpInfo         inetlookup.IpInfo
+	Port           int
+	Sni            string
+	Tls            *Tls
+	Http           *HttpInfo
+	TcpTime        time.Duration
+	TlsTime        time.Duration
+	HttpTime       time.Duration
+	Alive          error
+	SniBlockCause  error
+	Tcp1620        error
+	Siberian       error
+	ResolveDetails []ResolveDetail
 
 	// Set only if Tcp1620 == nil
 	Throughput Throughput
 }
 
-type Throughput struct {
-	TxBytes   int64
-	RxBytes   int64
-	TxElapsed time.Duration
-	RxElapsed time.Duration
-}
-
-var (
-	ErrBlockedBySni = errors.New("tls: blocked by sni") // Displayed verbatim in the TUI.
-	ErrInternal     = errors.New("webhost: internal error")
-	ErrSkip         = errors.New("webhost: skip")
+type (
+	checkInput struct {
+		group          string
+		ip             netip.Addr
+		port           int
+		sni            string
+		host           string
+		tcp1620Skip    bool
+		siberianSkip   bool
+		randomHostname bool
+		resolveErr     error
+		resolveDetails []ResolveDetail
+	}
+	hostCheckOptions struct {
+		connection          inetutil.TlsConnOpt
+		readTimeout         time.Duration
+		writeTimeout        time.Duration
+		headers             map[string]string
+		tcp1620Bytes        int
+		siberianFingerprint string
+		rootCAs             *x509.CertPool
+	}
 )
 
-func (t *Tls) VersionString() string {
-	if t == nil {
-		return " — "
-	}
-
-	switch t.V {
-	case tls.VersionTLS10:
-		return "1.0"
-	case tls.VersionTLS11:
-		return "1.1"
-	case tls.VersionTLS12:
-		return "1.2"
-	case tls.VersionTLS13:
-		return "1.3"
+func AliveOutcome(err error) Outcome {
+	switch {
+	case errors.Is(err, inetutil.ErrHttpMalformedResponse):
+		return CustomHttp
+	case errors.Is(err, ErrBlockedBySni), errors.Is(err, ErrDnsNotFound),
+		errors.Is(err, ErrDnsLocalAddr), errors.Is(err, ErrDnsNoAddr):
+		return Detected
+	case inetutil.IsKnownErr(err) &&
+		!errors.Is(err, inetutil.ErrInternal) &&
+		!errors.Is(err, inetutil.ErrTlsInvalidKeyShare) &&
+		!errors.Is(err, inetutil.ErrTlsBadRecordMac):
+		return Detected
 	default:
-		return " — "
+		return ordinaryOutcome(err)
 	}
 }
 
-// Kbps returns both rates when both directions were measured.
-func (t Throughput) Kbps() (*float64, *float64) {
-	if t.TxElapsed <= 0 || t.RxElapsed <= 0 {
-		return nil, nil
+func Tcp1620Outcome(err error) Outcome {
+	switch {
+	case errors.Is(err, inetutil.ErrTcpReadTimeout), errors.Is(err, inetutil.ErrTcpWriteTimeout):
+		return Detected
+	case errors.Is(err, inetutil.ErrTlsWriteBrokenPipe):
+		return Unsupported
+	default:
+		return ordinaryOutcome(err)
 	}
-
-	const bytesToKilobits = 8.0 / 1_000
-	txKbps := float64(t.TxBytes) / t.TxElapsed.Seconds() * bytesToKilobits
-	rxKbps := float64(t.RxBytes) / t.RxElapsed.Seconds() * bytesToKilobits
-	return &txKbps, &rxKbps
 }
 
-func Single(opt SingleOpt) SingleResult {
-	if opt.RandomHostname {
-		rndHostname, _ := randomHostname()
-		opt.Sni = rndHostname
-		opt.Host = rndHostname
+func SiberianOutcome(err error) Outcome {
+	if errors.Is(err, inetutil.ErrTlsHandshakeTimeout) || errors.Is(err, inetutil.ErrTlsHandshakeFail) {
+		return Detected
+	}
+	return ordinaryOutcome(err)
+}
+
+func checkHost(ctx context.Context, in checkInput, settings hostCheckOptions) SingleResult {
+	if in.randomHostname {
+		in.host = randomHostname()
+		in.sni = in.host
 	}
 
-	ipinfo := inetlookup.Default().IpInfo(opt.Ip)
 	res := SingleResult{
-		IpInfo: ipinfo,
-		Port:   opt.Port,
-		Sni:    opt.Sni,
-		Host:   opt.Host,
+		IpInfo:   inetlookup.IpInfo{Ip: in.ip},
+		Port:     in.port,
+		Sni:      in.sni,
+		Tcp1620:  ErrSkip,
+		Siberian: ErrSkip,
 	}
 
-	cfg := config.Get().Checkers.Webhost
-	tlsConnOpt := inetutil.TlsConnOpt{
-		Ctx:                 opt.Ctx,
-		Ip:                  opt.Ip,
-		Port:                opt.Port,
-		Sni:                 opt.Sni,
-		TcpConnTimeout:      cfg.TcpConnTimeout,
-		TcpWriteBuf:         cfg.TcpWriteBuf,
-		TcpReadBuf:          cfg.TcpReadBuf,
-		TlsHandshakeTimeout: cfg.TlsHandshakeTimeout,
-	}
+	tlsConnOpt := settings.connection
+	tlsConnOpt.Ip, tlsConnOpt.Port, tlsConnOpt.Sni = in.ip, in.port, in.sni
 
-	tlsConn, err := checkHandshakes(opt, tlsConnOpt)
+	tlsConn, timing, err, sniBlockCause := checkHandshakes(ctx, tlsConnOpt, in.randomHostname)
+	res.TcpTime, res.TlsTime = timing.Tcp, timing.Tls
 	if err != nil {
 		res.Alive = err
-		res.Tcp1620 = ErrSkip
-		res.Siberian = ErrSkip
+		res.SniBlockCause = sniBlockCause
 		return res
 	}
 	defer tlsConn.Close()
 
-	tlsConnState := tlsConn.ConnectionState()
-	res.Tls = &Tls{V: tlsConnState.Version}
-	if len(tlsConnState.PeerCertificates) > 0 {
-		cert := tlsConnState.PeerCertificates[0]
-		log.Println("webhost; ip: ", opt.Ip, "san: ", cert.DNSNames, "cn: ", cert.Subject.CommonName)
-		res.Tls.San = cert.DNSNames
-		res.Tls.Cn = cert.Subject.CommonName
-	}
-
-	if opt.Ctx.Err() != nil {
-		res.Tcp1620 = ErrSkip
-		res.Siberian = ErrSkip
+	res.Tls = buildTlsInfo(in.ip, tlsConn.ConnectionState(), in.sni, in.randomHostname, settings.rootCAs)
+	if ctx.Err() != nil {
+		res.Alive = ctx.Err()
 		return res
 	}
 
 	// The order of the checks is important.
-
-	res.Alive = checkAlive(opt, tlsConn)
-	if res.Alive != nil && res.Alive != inetutil.ErrHttpMalformedResponse {
-		res.Tcp1620 = ErrSkip
-		res.Siberian = ErrSkip
+	reqHost := requestURLHost(in.host, in.ip)
+	res.Http, res.HttpTime, res.Alive = checkAlive(ctx, reqHost, tlsConn, settings)
+	if res.Alive != nil && !errors.Is(res.Alive, inetutil.ErrHttpMalformedResponse) {
 		return res
 	}
-
-	if opt.Tcp1620skip || opt.Ctx.Err() != nil {
-		res.Tcp1620 = ErrSkip
-	} else {
-		thp, err := checkTcp1620(opt, tlsConnOpt)
-		if err != nil {
-			res.Tcp1620 = err
-		}
-		res.Throughput = thp
+	if !in.tcp1620Skip {
+		res.Throughput, res.Tcp1620 = checkTcp1620(ctx, tlsConnOpt, reqHost, settings, settings.tcp1620Bytes)
 	}
-
-	if opt.SiberianSkip || opt.Ctx.Err() != nil {
-		res.Siberian = ErrSkip
-	} else {
-		res.Siberian = checkSiberian(tlsConnOpt)
+	if !in.siberianSkip {
+		res.Siberian = checkSiberian(ctx, tlsConnOpt, settings.siberianFingerprint)
 	}
-
 	return res
 }
 
-func checkHandshakes(opt SingleOpt, tlsConnOpt inetutil.TlsConnOpt) (*tls.UConn, error) {
-	tlsConn, err := inetutil.GetHandshakedUTlsConn(tlsConnOpt)
-	if inetutil.IsInetutilErr(err) && !opt.RandomHostname && tlsConnOpt.Sni != "" {
-		// TODO: We can determine this in 1 pass using Org by IP + move that into config.
-		snis := []string{"cf.com", "google.com"}
-		for _, s := range snis {
-			tlsConnOpt.Sni = s
-			tlsConn, err = inetutil.GetHandshakedUTlsConn(tlsConnOpt)
-			if err == nil {
-				tlsConn.Close()
-				err = ErrBlockedBySni
-				break
-			}
-		}
-
+func checkHandshakes(ctx context.Context, tlsConnOpt inetutil.TlsConnOpt, randomHostname bool) (conn *tls.UConn, timing inetutil.TlsTiming, err, sniBlockCause error) {
+	conn, timing, origErr := inetutil.GetHandshakedUTlsConnTimed(ctx, tlsConnOpt)
+	if origErr == nil {
+		return conn, timing, nil, nil
 	}
-	return tlsConn, err
+	if !inetutil.IsKnownErr(origErr) || errors.Is(origErr, inetutil.ErrTcpConnTimeout) ||
+		randomHostname || tlsConnOpt.Sni == "" || ctx.Err() != nil {
+		return nil, timing, origErr, nil
+	}
+	for _, s := range sniFallbackProbes {
+		if ctx.Err() != nil {
+			return nil, timing, ctx.Err(), nil
+		}
+		probeOpt := tlsConnOpt
+		probeOpt.Sni = s
+		probeConn, probeErr := inetutil.GetHandshakedUTlsConn(ctx, probeOpt)
+		if probeErr == nil {
+			probeConn.Close()
+			return nil, timing, ErrBlockedBySni, origErr
+		}
+	}
+	return nil, timing, cmp.Or(ctx.Err(), origErr), nil
 }
 
-func checkAlive(opt SingleOpt, tlsConn *tls.UConn) error {
-	cfg := config.Get().Checkers.Webhost
-
-	req, err := http.NewRequest("HEAD", "https://"+opt.Host, http.NoBody)
+func checkAlive(ctx context.Context, host string, tlsConn *tls.UConn, settings hostCheckOptions) (*HttpInfo, time.Duration, error) {
+	if host == "" {
+		host = tlsConn.RemoteAddr().String()
+	}
+	req, err := http.NewRequest(http.MethodHead, "https://"+host, http.NoBody)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	req.Close = true
-	inetutil.SetHeaders(&req.Header, cfg.HttpStaticHeaders)
+	inetutil.SetHeaders(req.Header, settings.headers)
 
-	writeCtx, cancel := context.WithTimeout(opt.Ctx, cfg.TcpWriteTimeout)
-	defer cancel()
-	if _, err := inetutil.TlsWriteHttpRequest(writeCtx, tlsConn, req); err != nil {
-		return err
+	reqCtx := ctx
+	if timeout := cmp.Or(settings.readTimeout, settings.writeTimeout); timeout > 0 {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
-
-	readCtx, cancel := context.WithTimeout(opt.Ctx, cfg.TcpReadTimeout)
-	defer cancel()
-	stopClose := context.AfterFunc(readCtx, func() { tlsConn.Close() })
-	defer stopClose()
-	resp, err := inetutil.TlsReadHttpResponse(readCtx, tlsConn, bufio.NewReader(tlsConn))
+	start := time.Now()
+	resp, err := inetutil.TlsDoHttpRequest(reqCtx, tlsConn, req)
+	dur := time.Since(start)
 	if err != nil {
-		return err
+		return nil, 0, err
+	}
+	info := &HttpInfo{
+		Proto:  resp.Proto,
+		Status: resp.StatusCode,
+		Server: truncateRunes(strings.TrimSpace(resp.Header.Get("Server")), 120),
+		AltSvc: parseAltSvc(resp.Header.Values("Alt-Svc")),
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		info.Location = truncateRunes(strings.TrimSpace(resp.Header.Get("Location")), 200)
 	}
 	resp.Body.Close()
-
-	return nil
+	return info, dur, nil
 }
 
-func checkTcp1620(opt SingleOpt, tlsConnOpt inetutil.TlsConnOpt) (Throughput, error) {
-	tlsConn, err := inetutil.GetHandshakedUTlsConn(tlsConnOpt)
-	if err != nil {
-		return Throughput{}, err
+func ordinaryOutcome(err error) Outcome {
+	switch {
+	case err == nil:
+		return Clear
+	case errors.Is(err, ErrSkip):
+		return Skipped
+	default:
+		return Failed
 	}
-	defer tlsConn.Close()
+}
 
-	cfg := config.Get().Checkers.Webhost
-	body, _ := randomBytes(cfg.Tcp1620nBytes)
+func parseAltSvc(values []string) string {
+	const maxEntries = 4
+	type altSvcEntry struct{ proto, normAuth, formatted string }
 
-	// keep-alive increases the chance that we will be able to push enough data into the connection
-	req, err := http.NewRequest("POST", "https://"+opt.Host, bytes.NewReader(body))
-	if err != nil {
-		return Throughput{}, err
-	}
-	req.Close = false
-	inetutil.SetHeaders(&req.Header, cfg.HttpStaticHeaders)
+	var parsed []altSvcEntry
+	seen := make(map[string]struct{})
+	hasH3 := make(map[string]bool)
 
-	writeCtx, cancel := context.WithTimeout(opt.Ctx, cfg.TcpWriteTimeout)
-	defer cancel()
-	txStart := time.Now()
-	txBytes, err := inetutil.TlsWriteHttpRequest(writeCtx, tlsConn, req)
-	if err != nil {
-		return Throughput{}, err
-	}
-	txElapsed := time.Since(txStart)
-
-	if opt.Ctx.Err() != nil {
-		return Throughput{}, ErrSkip
-	}
-
-	readCtx, cancel := context.WithTimeout(opt.Ctx, cfg.TcpReadTimeout)
-	defer cancel()
-	stopClose := context.AfterFunc(readCtx, func() { tlsConn.Close() })
-	defer stopClose()
-	rxCr := &inetutil.CountingReader{Reader: tlsConn}
-	rxStart := time.Now()
-	resp, err := inetutil.TlsReadHttpResponse(readCtx, tlsConn, bufio.NewReader(rxCr))
-
-	if err != nil && err != inetutil.ErrHttpMalformedResponse {
-		return Throughput{}, err
-	}
-
-	if err == nil {
-		if _, err = io.Copy(io.Discard, resp.Body); err != nil {
-			if errors.Is(readCtx.Err(), context.DeadlineExceeded) {
-				return Throughput{}, inetutil.ErrTcpReadTimeout
+	for _, rawHeader := range values {
+		for entry := range strings.SplitSeq(rawHeader, ",") {
+			head, _, _ := strings.Cut(strings.TrimSpace(entry), ";")
+			proto, authority, ok := strings.Cut(strings.TrimSpace(head), "=")
+			proto = strings.ToLower(strings.TrimSpace(proto))
+			if !ok || proto == "" || strings.ContainsFunc(proto, func(r rune) bool {
+				return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' && r != '_' && r != '.'
+			}) {
+				continue
 			}
-			return Throughput{}, err
+			authority = strings.Trim(strings.TrimSpace(authority), `"`)
+			normAuth, formatted := authority, proto
+			switch {
+			case authority == "", authority == ":443":
+				normAuth = ""
+			case strings.HasPrefix(authority, ":"):
+				formatted += authority
+			default:
+				formatted += " " + truncateRunes(authority, 40)
+			}
+			if _, exists := seen[formatted]; exists {
+				continue
+			}
+			seen[formatted] = struct{}{}
+			if proto == "h3" {
+				hasH3[normAuth] = true
+			}
+			parsed = append(parsed, altSvcEntry{proto, normAuth, formatted})
 		}
-		defer resp.Body.Close()
 	}
 
-	rxElapsed := time.Since(rxStart)
-	return Throughput{
-		TxBytes:   txBytes,
-		TxElapsed: txElapsed,
-		RxBytes:   rxCr.Bytes,
-		RxElapsed: rxElapsed,
-	}, nil
+	out := make([]string, 0, min(len(parsed), maxEntries))
+	for _, entry := range parsed {
+		if len(out) == maxEntries {
+			break
+		}
+		if !(strings.HasPrefix(entry.proto, "h3-") && hasH3[entry.normAuth]) {
+			out = append(out, entry.formatted)
+		}
+	}
+	return strings.Join(out, ", ")
 }
 
-func checkSiberian(tlsConnOpt inetutil.TlsConnOpt) error {
-	cfg := config.Get().Checkers.Webhost
-	fingerprint := inetutil.Fingerprints[cfg.SiberianFingerprint]
-	if fingerprint == nil {
-		panic(fmt.Sprintf(`inetutil=>siberian-fingerprint / invalid value: "%s".`, cfg.SiberianFingerprint))
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
 	}
-	tlsConnOpt.ClientHelloId = *fingerprint
-	tlsConnOpt.OriginalAlpn = true
-
-	origSni := tlsConnOpt.Sni       // "valid" only if there is info in config
-	alphaSni, _ := randomHostname() // random sni allows to reset restriction context
-	betaSni, _ := randomHostname()
-
-	tlsConnOpt.Sni = alphaSni
-	alpha := siberianCheckSeq(tlsConnOpt, cfg.SiberianConnCount)
-	tlsConnOpt.Sni = betaSni
-	beta := siberianCheckSeq(tlsConnOpt, 1)
-
-	// Some services may return a TLS error if the SNI is random.
-	// In this case, it makes sense to try with a valid SNI first, and then with an empty one.
-	if alpha == inetutil.ErrTlsInternal || beta == inetutil.ErrTlsInternal {
-		alphaSni = origSni
-		betaSni = "" // as far as we know, empty SNI does not trigger "siberian" restrictions
-
-		tlsConnOpt.Sni = alphaSni
-		alpha = siberianCheckSeq(tlsConnOpt, cfg.SiberianConnCount)
-		tlsConnOpt.Sni = betaSni
-		beta = siberianCheckSeq(tlsConnOpt, 1)
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
 	}
-
-	log.Println("webhost; webhostSiberianCheck ip:", tlsConnOpt.Ip, "port:",
-		tlsConnOpt.Port, "alpha sni:", alphaSni, "result:", alpha, "beta sni:", betaSni, "res:", beta)
-
-	if (alpha != nil && beta == nil) ||
-		(alpha == inetutil.ErrTlsHandshakeTimeout && beta == inetutil.ErrTlsHandshakeTimeout) {
-		return alpha
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
 	}
-	return nil
+	return string(runes[:maxRunes-3]) + "..."
 }
 
-func siberianCheckSeq(tlsConnOpt inetutil.TlsConnOpt, count int) error {
-	// TODO: remove tlsConnOpt control from here
-	if tlsConnOpt.Ctx == nil {
-		tlsConnOpt.Ctx = context.Background()
+func requestURLHost(host string, ip netip.Addr) string {
+	if host != "" {
+		return host
 	}
-	g, ctx := errgroup.WithContext(tlsConnOpt.Ctx)
-	tlsConnOpt.Ctx = ctx
-
-	for range count {
-		g.Go(func() error {
-			tlsConn, err := inetutil.GetHandshakedUTlsConn(tlsConnOpt)
-			if err != nil {
-				return err
-			}
-			defer tlsConn.Close()
-			return nil
-		})
+	if ip.Is6() {
+		return "[" + ip.String() + "]"
 	}
-	return g.Wait()
+	return ip.String()
 }
 
-func randomBytes(n int) ([]byte, error) {
-	b := make([]byte, n)
-	_, err := io.ReadFull(rand.Reader, b)
-	if err != nil {
-		return nil, err
-	}
-	return b, nil
-}
-
-func randomHostname() (string, error) {
-	const tld = "com"
-	b := make([]byte, randomHostnameLen)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-
-	const rha = randomHostnameAlphabet
-	for i := range b {
-		b[i] = rha[int(b[i])%len(rha)]
-	}
-
-	return fmt.Sprintf("%s.%s", string(b), tld), nil
+func randomHostname() string {
+	return inetutil.RandomLabel(randomHostnameAlphabet, randomHostnameLen) + ".com"
 }

@@ -10,33 +10,46 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	"github.com/creativeprojects/go-selfupdate"
 	"github.com/creativeprojects/go-selfupdate/update"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/config"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetutil"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/internal/updatefile"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/internal/version"
 )
+
+const (
+	maxReleaseArchiveBytes = 128_000_000
+	maxReleaseBinaryBytes  = 256_000_000
+)
+
+var ErrUnsupportedOsOrArch = errors.New("updater/self: unsupported os/arch")
 
 type SelfCheckUpdatesResult struct {
 	AssetUrl      string
 	AssetFilename string
 	AssetVersion  string
-	Required      bool
 }
 
-var ErrUnsupportedOsOrArch = errors.New("updater/self: unsupported os/arch")
+// Available reports whether a newer release asset is ready to download.
+func (r SelfCheckUpdatesResult) Available() bool {
+	return r.AssetUrl != ""
+}
 
 func SelfUpdateDue() bool {
-	return updateDue(config.Get().Updater.SelfTsFile)
+	cfg := config.Get()
+	return updatefile.Due(cfg.DataPath(cfg.Updater.SelfTsFile), cfg.Updater.Period)
 }
 
 func SelfCheckUpdates(ctx context.Context) (SelfCheckUpdatesResult, error) {
-	cfg := config.Get().Updater
-	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	cfg := config.Get()
+	ctx, cancel := withTimeout(ctx, cfg.Updater.Timeout)
 	defer cancel()
 
 	// DetectLatest defaults to published releases and skips drafts and prereleases.
-	latest, found, err := selfupdate.DetectLatest(ctx, selfupdate.NewRepositorySlug(cfg.Self.Owner, cfg.Self.Repo))
+	latest, found, err := selfupdate.DetectLatest(ctx, selfupdate.NewRepositorySlug(cfg.Updater.Self.Owner, cfg.Updater.Self.Repo))
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return SelfCheckUpdatesResult{}, ctxErr
 	}
@@ -47,35 +60,42 @@ func SelfCheckUpdates(ctx context.Context) (SelfCheckUpdatesResult, error) {
 		return SelfCheckUpdatesResult{}, ErrUnsupportedOsOrArch
 	}
 	if latest.LessOrEqual(version.Value) {
-		markSelfUpdate()
+		markSelfUpdate(cfg.DataPath(cfg.Updater.SelfTsFile))
 		return SelfCheckUpdatesResult{}, nil
 	}
 	return SelfCheckUpdatesResult{
 		AssetUrl:      latest.AssetURL,
 		AssetFilename: latest.AssetName,
 		AssetVersion:  latest.Version(),
-		Required:      true,
 	}, nil
 }
 
-func SelfUpdate(ctx context.Context, url, filename, version string) error {
+func SelfUpdate(ctx context.Context, url, filename, tag string) error {
 	exe, err := selfUpdateTarget()
 	if err != nil {
 		return fmt.Errorf("locate dpich executable: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, config.Get().Updater.Timeout)
+	cfg := config.Get()
+	ctx, cancel := withTimeout(ctx, cfg.Updater.Timeout)
 	defer cancel()
 	if err := applyRelease(ctx, url, filename, exe); err != nil {
 		return fmt.Errorf("update %q: %w", exe, err)
 	}
-	markSelfUpdate()
-	log.Printf("updater/self: updated to %s", version)
+	markSelfUpdate(cfg.DataPath(cfg.Updater.SelfTsFile))
+	log.Printf("updater/self: updated to %s", tag)
 	return nil
 }
 
+func withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d > 0 {
+		return context.WithTimeout(ctx, d)
+	}
+	return ctx, func() {}
+}
+
 func applyRelease(ctx context.Context, url, filename, target string) error {
-	body, err := openDownload(ctx, url)
+	body, err := inetutil.OpenDownload(ctx, url, maxReleaseArchiveBytes)
 	if err != nil {
 		return err
 	}
@@ -89,7 +109,8 @@ func applyRelease(ctx context.Context, url, filename, target string) error {
 	if closer, ok := binary.(io.Closer); ok && binary != body {
 		defer closer.Close()
 	}
-	reader := bufio.NewReader(binary)
+	reader := bufio.NewReader(inetutil.NewCappedReader(binary, maxReleaseBinaryBytes,
+		fmt.Errorf("release executable exceeds %d bytes", maxReleaseBinaryBytes)))
 	if _, err := reader.Peek(1); err != nil {
 		return fmt.Errorf("read release executable: %w", err)
 	}
@@ -140,9 +161,8 @@ func termuxExecutable(termuxPath, argv0 string) (string, error) {
 	return "", errors.New("unable to resolve the Termux executable; run dpich by its absolute path")
 }
 
-func markSelfUpdate() {
-	cfg := config.Get()
-	if err := writeUpdateTimestamp(cfg.DataPath(cfg.Updater.SelfTsFile)); err != nil {
+func markSelfUpdate(path string) {
+	if err := updatefile.Touch(path); err != nil {
 		log.Printf("updater/self: write timestamp: %v", err)
 	}
 }

@@ -12,52 +12,79 @@ import (
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetutil"
 )
 
-var ErrDetected = errors.New("cidrwhitelist: detected")
-var ErrNoInetAccess = errors.New("cidrwhitelist: no internet access")
+var (
+	ErrDetected     = errors.New("cidrwhitelist: detected")
+	ErrNoInetAccess = errors.New("cidrwhitelist: no internet access")
+)
 
 func Check(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := inetutil.ValidateLocalInterface(); err != nil {
+		return err
+	}
 	cfg := config.Get().Checkers.CidrWhitelist
 
 	var wg sync.WaitGroup
-	var wlCount, regCount int32
+	var wlReached, regReached atomic.Bool
+	var interfaceErr atomic.Pointer[error]
+	reachable := func(ctx context.Context, url string) bool {
+		_, err := inetutil.HeadFirstResponse(ctx, url, inetutil.HttpOpt{BrowserHeaders: true})
+		if errors.Is(err, inetutil.ErrLocalInterface) {
+			interfaceErr.CompareAndSwap(nil, &err)
+		}
+		return err == nil
+	}
 
-	wlCtx, wlCancel := context.WithTimeout(ctx, cfg.Timeout)
-	regCtx, regCancel := context.WithTimeout(ctx, cfg.Timeout)
+	var regCtx context.Context
+	var regCancel context.CancelFunc
+	if cfg.Timeout > 0 {
+		regCtx, regCancel = context.WithTimeout(ctx, cfg.Timeout)
+	} else {
+		regCtx, regCancel = context.WithCancel(ctx)
+	}
+	wlCtx, wlCancel := context.WithCancel(regCtx)
 
 	defer wlCancel()
 	defer regCancel()
 
 	for _, url := range cfg.Regular {
 		wg.Go(func() {
-			if err := inetutil.Head(regCtx, url, true, true); err == nil {
+			if reachable(regCtx, url) {
 				regCancel()
-				wlCancel() // results are already clear
-				atomic.AddInt32(&regCount, 1)
+				regReached.Store(true)
 			}
 		})
 	}
 
 	for _, url := range cfg.Whitelisted {
 		wg.Go(func() {
-			if err := inetutil.Head(wlCtx, url, true, true); err == nil {
+			if reachable(wlCtx, url) {
 				wlCancel()
-				atomic.AddInt32(&wlCount, 1)
+				wlReached.Store(true)
 			}
 		})
 	}
 
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	// Resources not on the whitelist are available
-	if regCount > 0 {
+	if regReached.Load() {
 		return nil
 	}
-
-	// ONLY resources from the whitelist are available
-	if wlCount > 0 {
+	if errPtr := interfaceErr.Load(); errPtr != nil {
+		return *errPtr
+	}
+	if wlReached.Load() {
 		return ErrDetected
 	}
-
-	// It seems there is no Internet connection
 	return ErrNoInetAccess
+}
+
+// Completed reports whether Check reached a verdict, including no internet access.
+func Completed(err error) bool {
+	return err == nil || errors.Is(err, ErrDetected) || errors.Is(err, ErrNoInetAccess)
 }

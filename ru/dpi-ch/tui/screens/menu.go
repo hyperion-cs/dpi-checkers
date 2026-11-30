@@ -2,37 +2,44 @@ package screens
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
-	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/table"
 	tea "charm.land/bubbletea/v2"
-	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/config"
-	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetlookup"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/internal/checkmenu"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/tui/primitives"
 )
+
+var ErrUserCanceled = errors.New("tui: canceled by user")
 
 type Screen interface {
 	Update(tea.Msg) tea.Cmd
 	View() string
 }
 
+// DetailProvider is implemented by screens whose rows can open a detail overlay.
+type DetailProvider interface {
+	OpenDetail() primitives.DetailFunc
+	StepDetail(delta int) primitives.DetailFunc
+}
+
+// Cancelable is implemented by screens whose running check can be canceled in place.
+type Cancelable interface {
+	CanCancel() bool
+	MarkCanceling()
+}
+
 type OpenFunc func(context.Context) (Screen, tea.Cmd)
 
-const (
-	AllTitle           = "ALL"
-	whoamiTitle        = "Who am I?"
-	cidrwhitelistTitle = "Am I under the CIDR whitelist?"
-	dnsTitle           = "DNS"
-)
-
 type Menu struct {
-	pos     int
-	items   []menuItem
-	header  string
-	spinner spinner.Model
-	loading bool
+	pos    int
+	items  []menuItem
+	header string
 }
+
+type sessionDoneKey struct{}
 
 type menuItem struct {
 	name, desc string
@@ -40,49 +47,40 @@ type menuItem struct {
 	open       OpenFunc
 }
 
+// WithSessionDone attaches the screen lifetime channel so checks canceled in place can still finish reporting.
+func WithSessionDone(ctx context.Context, done <-chan struct{}) context.Context {
+	return context.WithValue(ctx, sessionDoneKey{}, done)
+}
+
 func NewMenu() *Menu {
-	m := &Menu{header: "Select what you want to check.", spinner: primitives.NewSpinner(), loading: !inetlookup.Inited()}
-	m.items = append(m.items,
-		menuItem{AllTitle, "long exec warn: run all checks specified in the config", true, OpenAll},
-		menuItem{whoamiTitle, "about your internet connection", true, openWhoami},
-		menuItem{cidrwhitelistTitle, "checks if a censor restricts tcp/udp connections by ip subnets", true, openCidrWhitelist},
-	)
-	for _, section := range config.Get().Checkers.Webhost.Sections {
-		m.items = append(m.items, menuItem{section.Name, section.Desc, section.Default, func(ctx context.Context) (Screen, tea.Cmd) {
-			return openWebhost(ctx, section.Targets)
-		}})
+	m := &Menu{header: "Select what you want to check."}
+	for _, entry := range checkmenu.Catalog() {
+		var open OpenFunc
+		switch entry.Kind {
+		case checkmenu.KindAll:
+			open = OpenAll
+		case checkmenu.KindWhoami:
+			open = openWhoami
+		case checkmenu.KindCidr:
+			open = openCidrWhitelist
+		case checkmenu.KindDns:
+			open = openDns
+		case checkmenu.KindWebhost:
+			targets := entry.Section.Targets
+			open = func(ctx context.Context) (Screen, tea.Cmd) { return openWebhost(ctx, targets) }
+		}
+		m.items = append(m.items, menuItem{entry.Title, entry.Description, entry.Featured, open})
 	}
-	m.items = append(m.items, menuItem{dnsTitle, "checks if a censor is spoofing dns responses, hijacking servers, DoH blocking, etc", true, openDns})
 	return m
 }
 
-func (m *Menu) Tick() tea.Cmd {
-	if m.loading {
-		return m.spinner.Tick
-	}
-	return nil
-}
-
 func (m *Menu) Update(msg tea.Msg) tea.Cmd {
-	if m.loading && inetlookup.Inited() {
-		m.loading = false
-	}
-	switch msg := msg.(type) {
-	case tea.KeyPressMsg:
-		if len(m.items) == 0 {
-			return nil
-		}
+	if msg, ok := msg.(tea.KeyPressMsg); ok && len(m.items) > 0 {
 		switch primitives.NormKey(msg.String()) {
 		case "up":
 			m.pos = (m.pos - 1 + len(m.items)) % len(m.items)
 		case "down":
 			m.pos = (m.pos + 1) % len(m.items)
-		}
-	case spinner.TickMsg:
-		if m.loading {
-			var cmd tea.Cmd
-			m.spinner, cmd = m.spinner.Update(msg)
-			return cmd
 		}
 	}
 	return nil
@@ -96,31 +94,47 @@ func (m *Menu) Selection() (string, OpenFunc) {
 	return primitives.TerminalText(item.name), item.open
 }
 
-func (m *Menu) Loading() bool {
-	return m.loading
-}
-
 func (m *Menu) View() string {
-	if m.loading {
-		return m.spinner.View() + " initialization"
-	}
-
 	var out strings.Builder
 	out.WriteString(m.header + "\n\n")
 	for i, item := range m.items {
 		name := primitives.TerminalText(item.name)
-		if !item.featured && i != m.pos {
-			name = primitives.InfoStyle.Render(name)
-		}
-		label := name + " " + primitives.SubtleStyle.Render(item.desc)
+		desc := primitives.TerminalText(item.desc)
 		if i == m.pos {
-			out.WriteString(primitives.SelectedStyle.Render("[x] " + label))
+			out.WriteString(primitives.ActiveRowStyle.Render("[x] " + name))
 		} else {
-			out.WriteString("[ ] " + label)
+			if !item.featured {
+				name = primitives.InfoStyle.Render(name)
+			}
+			out.WriteString("[ ] " + name)
+		}
+		if desc != "" {
+			out.WriteString(" " + primitives.SubtleStyle.Render(desc))
 		}
 		out.WriteString("\n")
 	}
 	out.WriteString("\n\n")
 	out.WriteString(primitives.SubtleStyle.Render(fmt.Sprintf("↑/↓: select%senter: choose%swasd: scroll%sq, esc: quit", primitives.DotChar, primitives.DotChar, primitives.DotChar)))
 	return out.String()
+}
+
+func sessionDone(ctx context.Context) <-chan struct{} {
+	done, _ := ctx.Value(sessionDoneKey{}).(<-chan struct{})
+	return done
+}
+
+func stepTableDetail(tbl *table.Model, delta int, open func() primitives.DetailFunc) primitives.DetailFunc {
+	if delta == 0 {
+		return nil
+	}
+	prev := tbl.Cursor()
+	if delta < 0 {
+		tbl.MoveUp(-delta)
+	} else {
+		tbl.MoveDown(delta)
+	}
+	if tbl.Cursor() == prev {
+		return nil
+	}
+	return open()
 }

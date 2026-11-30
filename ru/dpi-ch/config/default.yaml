@@ -1,6 +1,9 @@
 # THIS CONFIG FILE WILL BE EMBEDDED IN THE BINARY.
 # For user configuration, use "config.yaml".
 
+webui:
+  port: 8080
+
 checkers:
   webhost:
     sections:
@@ -204,7 +207,6 @@ checkers:
     tcp-write-buf: 4096
     tcp-read-buf: 4096
     tcp1620-n-bytes: 65536
-    siberian-conn-count: 4
     siberian-fingerprint: chrome # chrome (v133) observed in the "siberian" restrictions
     http-static-headers:
       Accept: "*/*"
@@ -237,6 +239,8 @@ checkers:
       label-alpha: abcdefghijkmnopqrstuvwyz0123456789
 
     resolve:
+      check-system: true
+
       plain-opt:
         query-timeout: 10s
         provider-timeout: 1m
@@ -346,6 +350,10 @@ checkers:
             hosts:
               - 95.85.95.85:53
               - 2.56.220.2:53
+          doh:
+            filter: org("gcore") || org("g-core")
+            hosts:
+              - https.gcoredns.com
 
         - name: AliDNS
           plain:
@@ -383,6 +391,10 @@ checkers:
             hosts:
               - 77.88.8.8:53
               - 77.88.8.1:53
+          doh:
+            filter: org("yandex")
+            hosts:
+              - common.dot.dns.yandex.net
 
         - name: NSDI
           plain:
@@ -400,12 +412,12 @@ checkers:
 
         - name: Comss.one DNS
           plain:
-            filter: org("jsc iot") || org("timeweb")
+            filter: org("jsc iot") || org("timeweb") || subnet("45.8.146.0/24") # AS29182 block missing in GeoLite2-ASN
             hosts:
               - 83.220.169.155:53
               - 212.109.195.93:53
           doh:
-            filter: org("jsc iot") || org("timeweb")
+            filter: org("jsc iot") || org("timeweb") || subnet("45.8.146.0/24") # AS29182 block missing in GeoLite2-ASN
             hosts:
               - dns.comss.one
 
@@ -414,6 +426,10 @@ checkers:
             filter: org("selectel")
             hosts:
               - 193.58.251.251:53
+          doh:
+            filter: org("skydns")
+            hosts:
+              - doh.skydns.ru
 
   whoami:
     timeout: 15s
@@ -440,9 +456,13 @@ webhostfarm:
   tls-handshake-timeout: 3s
 
 inetlookup:
+  startup-timeout: 15m
+  updates-enabled: true
+  update-period: 24h
+  update-timeout: 120s
   mail-api-url: https://ip.mail.ru/
   ripe-api-url: https://stat.ripe.net/data/
-  yandex-api-url: https://yandex.ru/internet/api/v0/
+  yandex-api-url: https://ipv4-internet.yandex.net/api/v0/
 
 inetutil:
   iface: ""            # empty is default network interface

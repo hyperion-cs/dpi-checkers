@@ -11,55 +11,59 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/config"
-	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetlookup"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/internal/version"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/tui/primitives"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/updater"
 )
 
 const UpdaterTitle = "Updater"
 
+type UpdaterDoneMsg struct{}
+
 type Updater struct {
-	ctx             context.Context
 	err             error
 	restartRequired bool
 	fetching        bool
+	pendingSelf     bool
+	ctx             context.Context
 	spinner         spinner.Model
 	progress        string
 }
 
 type updaterErrMsg struct{ err error }
-type updaterStartInetlookupMsg struct{}
 type updaterSelfDoneMsg struct{ version string }
+type updaterLookupDoneMsg struct{}
 
-type UpdaterDoneMsg struct{}
-
-func OpenUpdater(ctx context.Context) (Screen, tea.Cmd) {
+func OpenUpdater(ctx context.Context, lookupResult <-chan error) (Screen, tea.Cmd) {
 	cfg := config.Get()
-	updateGeoLite := cfg.Updater.ForceInetlookupUpdate || (cfg.Updater.Enabled && updater.GeoliteDue())
+	updateLookup := lookupResult != nil
 	var updateSelf bool
-	if !cfg.Updater.ForceInetlookupUpdate && !config.Container() && !(cfg.All.Flag && cfg.All.AutoExit) {
+	if !version.Container() && !(cfg.All.Flag && cfg.All.AutoExit) {
 		updateSelf = cfg.Updater.ForceUpdate || (cfg.Updater.Enabled && updater.SelfUpdateDue())
 	}
-	if !updateSelf && !updateGeoLite {
+	if !updateSelf && !updateLookup {
 		return nil, nil
 	}
 
 	model := &Updater{fetching: true, spinner: primitives.NewSpinner(), ctx: ctx}
-	if !updateSelf {
-		return model, model.startInetlookup()
+	if updateLookup {
+		model.pendingSelf = updateSelf
+		model.progress = "checking for inetlookup updates..."
+		return model, tea.Batch(updaterInetlookupCmd(ctx, lookupResult), model.spinner.Tick)
 	}
-
 	model.progress = "checking for updates to itself"
-	return model, tea.Batch(
-		updaterSelfCmd(ctx, cfg.Updater.ForceUpdate, updateGeoLite),
-		model.spinner.Tick,
-	)
+	return model, tea.Batch(updaterSelfCmd(ctx, cfg.Updater.ForceUpdate), model.spinner.Tick)
 }
 
 func (model *Updater) Update(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
-	case updaterStartInetlookupMsg:
-		return model.startInetlookup()
+	case updaterLookupDoneMsg:
+		if model.pendingSelf {
+			model.pendingSelf = false
+			model.progress = "checking for updates to itself"
+			return updaterSelfCmd(model.ctx, config.Get().Updater.ForceUpdate)
+		}
+		return func() tea.Msg { return UpdaterDoneMsg{} }
 	case updaterSelfDoneMsg:
 		model.fetching = false
 		model.restartRequired = true
@@ -77,29 +81,34 @@ func (model *Updater) Update(msg tea.Msg) tea.Cmd {
 	return nil
 }
 
-func (model *Updater) startInetlookup() tea.Cmd {
-	model.progress = "checking for geoip updates"
-	model.fetching = true
-	return tea.Batch(updaterInetlookupCmd(model.ctx), model.spinner.Tick)
+func (model *Updater) View() string {
+	if model.err != nil {
+		if isTimeoutErr(model.err) {
+			return "⚠️ error: network timeout while checking for updates"
+		}
+		return fmt.Sprintf("⚠️ error: %s", primitives.TerminalText(model.err.Error()))
+	}
+	if model.fetching {
+		return fmt.Sprintf("%s %s\n", model.spinner.View(), primitives.TerminalText(model.progress))
+	}
+	if model.restartRequired {
+		return fmt.Sprintf("✅ dpi-ch utility has been updated (=> %s). Please restart.", primitives.TerminalText(model.progress))
+	}
+	return "noop"
 }
 
-func updaterSelfCmd(ctx context.Context, force, updateGeoLite bool) tea.Cmd {
+func updaterSelfCmd(ctx context.Context, force bool) tea.Cmd {
 	return func() tea.Msg {
 		upd, err := updater.SelfCheckUpdates(ctx)
-		unsupported := errors.Is(err, updater.ErrUnsupportedOsOrArch)
-		if err != nil && !unsupported {
+		if err != nil && !errors.Is(err, updater.ErrUnsupportedOsOrArch) {
 			if force {
 				return updaterErrMsg{err: err}
 			}
 			log.Printf("updater/self: %v", err)
 		}
-		if err != nil || !upd.Required {
-			if updateGeoLite && (unsupported || !force) {
-				return updaterStartInetlookupMsg{}
-			}
+		if err != nil || !upd.Available() {
 			return UpdaterDoneMsg{}
 		}
-
 		if err := updater.SelfUpdate(ctx, upd.AssetUrl, upd.AssetFilename, upd.AssetVersion); err != nil {
 			return updaterErrMsg{err: err}
 		}
@@ -107,18 +116,17 @@ func updaterSelfCmd(ctx context.Context, force, updateGeoLite bool) tea.Cmd {
 	}
 }
 
-func updaterInetlookupCmd(ctx context.Context) tea.Cmd {
+func updaterInetlookupCmd(ctx context.Context, result <-chan error) tea.Cmd {
 	return func() tea.Msg {
-		if err := updater.GeoliteUpdate(ctx); err != nil {
-			if ctx.Err() != nil {
+		select {
+		case err := <-result:
+			if err != nil {
 				return updaterErrMsg{err: err}
 			}
-			if lookupErr := inetlookup.InitDefault(); lookupErr != nil {
-				return updaterErrMsg{err: errors.Join(err, lookupErr)}
-			}
-			log.Printf("updater/geolite: using local database after update failed: %v", err)
+			return updaterLookupDoneMsg{}
+		case <-ctx.Done():
+			return nil
 		}
-		return UpdaterDoneMsg{}
 	}
 }
 
@@ -128,20 +136,4 @@ func isTimeoutErr(err error) bool {
 	}
 	ne, ok := errors.AsType[net.Error](err)
 	return ok && ne.Timeout()
-}
-
-func (model *Updater) View() string {
-	if model.err != nil {
-		if isTimeoutErr(model.err) {
-			return "⚠️ error: network timeout while checking for updates"
-		}
-		return fmt.Sprintf("⚠️ error: %v", model.err)
-	}
-	if model.fetching {
-		return fmt.Sprintf("%s %s\n", model.spinner.View(), model.progress)
-	}
-	if model.restartRequired {
-		return fmt.Sprintf("✅ dpi-ch utility has been updated (=> %s). Please restart.", model.progress)
-	}
-	return "noop"
 }

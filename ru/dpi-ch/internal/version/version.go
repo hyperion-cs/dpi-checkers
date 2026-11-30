@@ -1,5 +1,12 @@
 package version
 
-const Init = "v0.0.0"
+const defVersion = "v0.0.0"
 
-var Value = Init
+var (
+	Value          = defVersion
+	containerBuild = "false"
+)
+
+func Container() bool {
+	return containerBuild == "true"
+}

@@ -2,7 +2,6 @@ package whoami
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/config"
@@ -10,43 +9,24 @@ import (
 )
 
 type Result struct {
-	Ip       string
-	Subnet   string
-	Asn      string
-	Org      string
-	Location string
-	Ttlb     time.Duration
+	inetlookup.IpInfoStrings
+	Ttlb time.Duration
 }
 
 func Check(ctx context.Context) (Result, error) {
-	cfg := config.Get().Checkers.Whoami
-	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	networkCtx := ctx
+	var cancel context.CancelFunc = func() {}
+	if timeout := config.Get().Checkers.Whoami.Timeout; timeout > 0 {
+		networkCtx, cancel = context.WithTimeout(ctx, timeout)
+	}
 	defer cancel()
 
-	ttlbStart := time.Now()
-	ip, err := inetlookup.GetExternalIpViaMail(ctx)
-	if err != nil {
-		ttlbStart = time.Now()
-		ip, err = inetlookup.GetExternalIpViaYandex(ctx)
-	}
-	if err != nil {
-		ttlbStart = time.Now()
-		ip, err = inetlookup.GetExternalIpViaRipe(ctx)
-	}
+	ip, ttlb, err := inetlookup.ExternalIp(networkCtx)
 	if err != nil {
 		return Result{}, err
 	}
-	ttlb := time.Since(ttlbStart)
 
-	il := inetlookup.Default()
-	info := il.IpInfo(ip)
-
-	return Result{
-		Ip:       info.Ip.String(),
-		Subnet:   info.Subnet.String(),
-		Asn:      fmt.Sprintf("AS%d", info.Asn),
-		Org:      info.Org,
-		Location: info.CountryIso,
-		Ttlb:     ttlb,
-	}, nil
+	cancel()
+	items, err := inetlookup.Default().IpInfo(ctx, ip)
+	return Result{IpInfoStrings: inetlookup.IpInfoAsStrings(items[0]), Ttlb: ttlb}, err
 }

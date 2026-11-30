@@ -1,0 +1,28 @@
+#dpich-web {
+  --status-ok: light-dark(#008000, #0f0);
+  --status-detected: light-dark(#800000, #f55);
+  --status-incomplete: light-dark(#000080, #fff);
+  --status-alternate: light-dark(#008080, #0ff);
+  --status-timeout: light-dark(#9d581e, #ff0);
+  --status-error: light-dark(#800080, #f0f);
+  --status-skipped: light-dark(#545454, #c0c0c0);
+  --host-possible-color: light-dark(#808000, #ff0);
+}
+
+:where(#dpich-web) {
+  [data-tone="ok"] { --status-color: var(--status-ok); }
+  [data-tone="detected"] { --status-color: var(--status-detected); }
+  [data-tone="incomplete"] { --status-color: var(--status-incomplete); }
+  [data-tone="alternate"] { --status-color: var(--status-alternate); }
+  :is([data-tone="timeout"], [data-tone="warning"]) { --status-color: var(--status-timeout); }
+  [data-tone="error"] { --status-color: var(--status-error); }
+  [data-tone="skipped"] { --status-color: var(--status-skipped); }
+}
+
+body { margin: 0; }
+
+.dp-content {
+  display: grid;
+  gap: 5px;
+  padding: 6px;
+}

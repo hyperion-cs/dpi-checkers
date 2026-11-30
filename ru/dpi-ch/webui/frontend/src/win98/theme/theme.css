@@ -1,0 +1,112 @@
+.win98-desktop {
+  /* Public palette for application-owned content inside the desktop. */
+  --win98-field: var(--field);
+  --win98-text: var(--text);
+  --win98-link-text: var(--link-text);
+  --win98-table-divider: var(--table-divider);
+  --win98-edge-shadow: var(--edge-shadow);
+  --win98-edge-highlight: var(--edge-highlight);
+
+  --raised-bevel:
+    inset -1px -1px var(--edge-dark), inset 1px 1px var(--edge-highlight),
+    inset -2px -2px var(--edge-shadow), inset 2px 2px var(--edge-light);
+  --preferred-bevel:
+    inset 0 0 0 1px var(--edge-dark), inset -2px -2px var(--edge-dark),
+    inset 2px 2px var(--edge-highlight), inset -3px -3px var(--edge-shadow),
+    inset 3px 3px var(--edge-light);
+  --pressed-bevel:
+    inset -1px -1px var(--edge-highlight), inset 1px 1px var(--edge-dark),
+    inset -2px -2px var(--pressed-highlight), inset 2px 2px var(--pressed-shadow);
+  --field-bevel:
+    inset 1px 1px var(--edge-shadow), inset -1px -1px var(--edge-highlight),
+    inset 2px 2px var(--edge-dark), inset -2px -2px var(--edge-light);
+  --window-bevel:
+    inset -1px -1px var(--frame-edge), inset 1px 1px var(--frame-highlight),
+    inset -2px -2px var(--edge-shadow), inset 2px 2px var(--edge-highlight);
+
+  color-scheme: light;
+  --desktop: #008080;
+  --desktop-text: #fff;
+  --face: #c0c0c0;
+  --field: #fff;
+  --text: #000;
+  --selection: #000080;
+  --selection-text: #fff;
+  /* The two-color dither is anchored behind the rotated vertical label. */
+  --start-brand-background: #000080 url("../desktop/icons/start-brand-dither.png") top no-repeat;
+  --link-text: #000080;
+  --disabled-text: #7f7f7f;
+  --caption: #000080;
+  --caption-end: #1084d0;
+  --caption-text: #fff;
+  --inactive-caption: #808080;
+  --inactive-caption-end: #b5b5b5;
+  --inactive-caption-text: #c0c0c0;
+  --caption-width: 16px;
+  --caption-height: 14px;
+  --edge-highlight: #fff;
+  --edge-light: #dfdfdf;
+  --edge-shadow: #7f7f7f;
+  --edge-dark: #000;
+  --frame-edge: var(--edge-dark);
+  --frame-highlight: var(--edge-light);
+  --pressed-shadow: #808080;
+  --pressed-highlight: #c4c4c4;
+  --table-divider: var(--face);
+  --table-card-heading: var(--edge-light);
+  --table-empty-cell: repeating-conic-gradient(var(--edge-light) 0 25%, var(--field) 0 50%) 0 0 / 2px 2px;
+  --scroll-track-dot: var(--field);
+  --task-selection: repeating-conic-gradient(var(--edge-light) 0 25%, var(--face) 0 50%) 0 0 / 2px 2px;
+  --progress-fill: #000080;
+}
+
+.win98-desktop[data-theme="high-contrast-black"] {
+  color-scheme: dark;
+  --desktop: #000;
+  --face: #000;
+  --field: #000;
+  --text: #fff;
+  --selection: #800080;
+  --start-brand-background: var(--selection);
+  --link-text: #0ff;
+  --disabled-text: #0f0;
+  --caption: #800080;
+  --caption-end: var(--caption);
+  --inactive-caption: #008000;
+  --inactive-caption-end: var(--inactive-caption);
+  --inactive-caption-text: #fff;
+  /* Caption controls measured in Windows 98 High Contrast Black. */
+  --caption-width: 18px;
+  --caption-height: 16px;
+  --caption-glyphs: url("../windows/icons/caption-glyphs-high-contrast.png");
+  --caption-bevel:
+    inset -1px -1px var(--edge-dark), inset 1px 1px var(--edge-highlight),
+    inset -2px -2px var(--edge-shadow), inset 2px 2px var(--edge-highlight);
+  --edge-highlight: #c0c0c0;
+  --edge-light: #fff;
+  --edge-shadow: #808080;
+  --edge-dark: #fff;
+  --frame-edge: #ff0;
+  --frame-highlight: var(--frame-edge);
+  --pressed-shadow: #808080;
+  --pressed-highlight: #c0c0c0;
+  --table-divider: var(--edge-shadow);
+  --table-card-heading: var(--field);
+  --table-empty-cell: conic-gradient(at 1px 1px, var(--field) 0 270deg, var(--edge-shadow) 270deg 360deg) 0 0 / 4px 4px;
+  --scroll-track-dot: var(--edge-shadow);
+  --task-selection: var(--selection);
+  --progress-fill: #ff0;
+}
+
+/* Match the browser's root canvas and mobile gesture bar to the fullscreen taskbar surface. */
+:root:has(.win98-fullscreen),
+body:has(.win98-fullscreen) {
+  color-scheme: light;
+  background: #c0c0c0;
+}
+
+:root:has(.win98-fullscreen[data-theme="high-contrast-black"]),
+body:has(.win98-fullscreen[data-theme="high-contrast-black"]) {
+  color-scheme: dark;
+  background: #000;
+}

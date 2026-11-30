@@ -1,0 +1,13 @@
+{
+  "pages": {
+    "checks": "/",
+    "run": "/lastCheck",
+    "report": "/report",
+    "server": "/server"
+  },
+  "api": {
+    "prefix": "/api",
+    "socket": "",
+    "report": "/reports/{file}"
+  }
+}

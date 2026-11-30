@@ -2,136 +2,63 @@ package dns
 
 import (
 	"context"
-	"errors"
 
-	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/config"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/gochan"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetlookup"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetutil"
 )
 
-type plainInput struct {
-	Id       string
-	Ctx      context.Context
-	Provider plainProvider
-	Targets  []target
-}
-
-type dohInput struct {
-	Id       string
-	Ctx      context.Context
-	Provider dohProvider
-	Targets  []target
-}
-
-func PlainGochan(ctx context.Context) <-chan Verdict {
-	cfg := config.Get().Checkers.Dns.Resolve
-	in := make(chan plainInput)
-	out := gochan.Start(gochan.GochanOpt[plainInput, Verdict]{
-		Ctx:     ctx,
-		Workers: cfg.PlainOpt.Workers,
-		Input:   in,
-		Executor: func(in plainInput) Verdict {
-			if len(in.Provider.Addrs) == 0 {
-				return Verdict{
-					Provider: in.Id,
-					Verdict:  ErrSkip,
-				}
-			}
-
-			ctx, cancel := context.WithTimeoutCause(in.Ctx, cfg.PlainOpt.ProviderTimeout, ErrProviderTimeout)
-			defer cancel()
-			matrix := plainMatrix(ctx, in.Provider, in.Targets)
-			hijacking := plainHijacking(ctx, in.Provider)
-			verdict := plainVerdict(matrix, hijacking)
-			if errors.Is(context.Cause(ctx), ErrProviderTimeout) {
-				verdict = errors.Join(verdict, ErrProviderTimeout)
-			}
-			return Verdict{
-				Provider: in.Id,
-				Verdict:  verdict,
-			}
-		},
-	})
-
-	items := []plainInput{}
-	for _, p := range cfg.Providers {
-		items = append(items, plainInput{
-			Id:       p.Name,
-			Ctx:      ctx,
-			Provider: plainProvider{Addrs: p.Plain.Hosts, Filter: p.Plain.Filter},
-			Targets:  targets(),
-		})
+func (p Plan) SystemGochan(ctx context.Context) <-chan ProviderResult {
+	if !p.checkSystem {
+		return gochan.Closed[ProviderResult]()
 	}
-
-	gochan.Push(ctx, in, items)
-	return out
-}
-
-func DohGochan(ctx context.Context) <-chan Verdict {
-	cfg := config.Get().Checkers.Dns.Resolve
-	in := make(chan dohInput)
-	out := gochan.Start(gochan.GochanOpt[dohInput, Verdict]{
-		Ctx:     ctx,
-		Workers: cfg.DohOpt.Workers,
-		Input:   in,
-		Executor: func(in dohInput) Verdict {
-			if len(in.Provider.Hosts) == 0 {
-				return Verdict{
-					Provider: in.Id,
-					Verdict:  ErrSkip,
-				}
-			}
-
-			ctx, cancel := context.WithTimeoutCause(in.Ctx, cfg.DohOpt.ProviderTimeout, ErrProviderTimeout)
-			defer cancel()
-			matrix := dohMatrix(ctx, in.Provider, in.Targets)
-			verdict := dohVerdict(matrix)
-			if errors.Is(context.Cause(ctx), ErrProviderTimeout) {
-				verdict = errors.Join(verdict, ErrProviderTimeout)
-			}
-			return Verdict{
-				Provider: in.Id,
-				Verdict:  verdict,
-			}
-		},
+	return gochan.Map(ctx, 1, []int{0}, func(int) ProviderResult {
+		errs, findings := p.checkSystemResult(ctx)
+		return ProviderResult{
+			Provider: "System",
+			Errs:     errs,
+			Findings: findings,
+		}
 	})
-
-	items := []dohInput{}
-	for _, p := range cfg.Providers {
-		items = append(items, dohInput{
-			Id:       p.Name,
-			Ctx:      ctx,
-			Provider: dohProvider{Hosts: p.DoH.Hosts, Filter: p.DoH.Filter},
-			Targets:  targets(),
-		})
-	}
-
-	gochan.Push(ctx, in, items)
-	return out
 }
 
-func LeakGochan(ctx context.Context) <-chan LeakResult {
-	cfg := config.Get().Checkers.Dns.Leak
+func (p Plan) PlainGochan(ctx context.Context) <-chan ProviderResult {
+	return p.runProviders(ctx, p.plain, p.cfg.Checkers.Dns.Resolve.PlainOpt.Workers, p.checkPlainResult)
+}
 
-	in := make(chan struct{})
-	out := gochan.Start(gochan.GochanOpt[struct{}, LeakResult]{
-		Ctx:     ctx,
-		Workers: cfg.Workers,
-		Input:   in,
-		Executor: func(in struct{}) LeakResult {
-			return leakWithIpInfo(ctx)
-		},
+func (p Plan) DohGochan(ctx context.Context) <-chan ProviderResult {
+	return p.runProviders(ctx, p.doh, p.cfg.Checkers.Dns.Resolve.DohOpt.Workers, p.checkDohResult)
+}
+
+func (p Plan) LeakGochan(ctx context.Context) <-chan LeakResult {
+	return gochan.Times(ctx, p.cfg.Checkers.Dns.Leak.Workers, p.LeakAttempts(), func() LeakResult {
+		return checkLeak(ctx, p.leakResolvers)
 	})
-
-	gochan.Repeat(ctx, in, struct{}{}, cfg.Times)
-	return out
 }
 
-func targets() []target {
-	cfg := config.Get().Checkers.Dns.Resolve
-	result := []target{}
-	for _, t := range cfg.Targets {
-		result = append(result, target{Hostname: t.Host, Filter: t.Filter})
+func (p Plan) LeakExitGochan(ctx context.Context) <-chan *inetlookup.IpInfoStrings {
+	if p.LeakAttempts() == 0 {
+		return gochan.Closed[*inetlookup.IpInfoStrings]()
 	}
+	return gochan.Map(ctx, 1, []int{0}, func(int) *inetlookup.IpInfoStrings {
+		return p.lookupLeakExit(ctx)
+	})
+}
 
-	return result
+func (p Plan) runProviders(ctx context.Context, indices []int, workers int, check func(context.Context, int) ([]error, []Finding)) <-chan ProviderResult {
+	if err := inetutil.ValidateLocalInterface(); err != nil {
+		workers = 1
+		errs := NormalizeErrors(err)
+		check = func(context.Context, int) ([]error, []Finding) {
+			return errs, []Finding{{Err: errs[0]}}
+		}
+	}
+	return gochan.Map(ctx, workers, indices, func(i int) ProviderResult {
+		errs, findings := check(ctx, i)
+		return ProviderResult{
+			Provider: p.cfg.Checkers.Dns.Resolve.Providers[i].Name,
+			Errs:     errs,
+			Findings: findings,
+		}
+	})
 }

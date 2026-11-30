@@ -14,199 +14,300 @@ import (
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/checkers/webhost"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/checkers/whoami"
 	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/config"
+	"github.com/hyperion-cs/dpi-checkers/ru/dpi-ch/inetlookup"
 )
-
-type Task uint8
-
-const (
-	TaskNone Task = iota
-	TaskWhoami
-	TaskCidrWhitelist
-	TaskDnsLeak
-	TaskDnsPlain
-	TaskDnsDoh
-	TaskWebhost
-)
-
-type State uint8
 
 const (
 	StateRunning State = iota
 	StateOk
 	StateError
 	StateTimeout
+	StateCanceled
 )
 
+const (
+	EventStarted   EventKind = "started"
+	EventTaskReady EventKind = "task_ready"
+	EventResolver  EventKind = "resolver"
+	EventProvider  EventKind = "provider"
+	EventDiscovery EventKind = "discovery"
+	EventHost      EventKind = "host"
+)
+
+type State uint8
+
+type EventKind string
+
+// Progress identifies a task and what happened, independently of how it is displayed.
 type Progress struct {
-	Task  Task
-	Index int
-	State State
-	Msg   string
+	Kind    EventKind
+	Task    Task
+	Index   int
+	Section string
+	Subject string
+	State   State
 }
 
-func Gochan(ctx context.Context) <-chan Progress {
-	cfg := config.Get()
-	progressCh := make(chan Progress, 16)
-	r := &ReportDto{Version: version}
+// HostDiscovery describes the hosts found for one webhost section.
+type HostDiscovery struct {
+	Found   int
+	Planned int
+	Done    bool
+}
 
-	go func() {
-		defer close(progressCh)
-		var wg sync.WaitGroup
-		sendProgress(ctx, progressCh, Progress{Msg: "started"})
+// Update reports progress and carries unversioned result fragments for ReportDto.Merge.
+type Update struct {
+	Progress
+	Result        *ReportDto
+	HostDiscovery *HostDiscovery
+}
 
-		var whoamiResult *WhoamiDto
-		if slices.Contains(cfg.All.Checkers, "whoami") {
-			wg.Go(func() {
-				whoamiRes, whoamiErr := whoami.Check(ctx)
-				val := whoamiDto(whoamiRes, whoamiErr)
-				whoamiResult = &val
-				sendProgress(ctx, progressCh, Progress{
-					Task: TaskWhoami, State: errorState(whoamiErr), Msg: "whoami ready",
-				})
-			})
+// Run executes a plan, publishing updates serially.
+func (plan PreparedPlan) Run(ctx context.Context, update func(Update)) error {
+	var updateMu sync.Mutex
+	emit := func(event Update) {
+		updateMu.Lock()
+		defer updateMu.Unlock()
+		if update != nil {
+			update(event)
 		}
+	}
 
-		var cidrResult *CidrWhitelistDto
-		if slices.Contains(cfg.All.Checkers, "cidrwhitelist") {
-			wg.Go(func() {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := config.ValidateWebhostSections(plan.webhost); err != nil {
+		return err
+	}
+	emit(Update{Progress: Progress{Kind: EventStarted}})
+	var whoamiExit chan *inetlookup.IpInfoStrings
+	if slices.ContainsFunc(plan.tasks, func(t PlannedTask) bool { return t.Task == TaskWhoami }) {
+		whoamiExit = make(chan *inetlookup.IpInfoStrings, 1)
+	}
+	var wg sync.WaitGroup
+	for _, task := range plan.tasks {
+		wg.Go(func() {
+			switch task.Task {
+			case TaskWhoami:
+				defer close(whoamiExit)
+				result, err := whoami.Check(ctx)
+				if err == nil && (result.Location != "" || result.Asn != "") {
+					info := result.IpInfoStrings
+					whoamiExit <- &info
+				}
+				if ctx.Err() != nil && result.Ip == "" {
+					return
+				}
+				val := whoamiDto(result, err)
+				emit(task.readyUpdate(ctx, errorState(err), &ReportDto{Whoami: &val}))
+			case TaskCidrWhitelist:
 				err := cidrwhitelist.Check(ctx)
+				completed := cidrwhitelist.Completed(err)
+				if ctx.Err() != nil && !completed {
+					return
+				}
 				val := cidrWhitelistDto(err)
-				cidrResult = &val
 				state := errorState(err)
-				if err == cidrwhitelist.ErrDetected || err == cidrwhitelist.ErrNoInetAccess {
+				if completed {
 					state = StateOk
 				}
-				sendProgress(ctx, progressCh, Progress{
-					Task: TaskCidrWhitelist, State: state, Msg: "cidrwhitelist ready",
-				})
-			})
+				emit(task.readyUpdate(ctx, state, &ReportDto{CidrWhitelist: &val}))
+			case TaskDnsSystem:
+				collectDnsSystem(ctx, plan.dnsPlan.SystemGochan(ctx), task, emit)
+			case TaskDnsLeak:
+				var exitCh <-chan *inetlookup.IpInfoStrings = whoamiExit
+				if exitCh == nil {
+					exitCh = plan.dnsPlan.LeakExitGochan(ctx)
+				}
+				collectDnsLeak(ctx, plan.dnsPlan.LeakGochan(ctx), exitCh, task, emit)
+			case TaskDnsPlain:
+				collectDnsProviders(ctx, plan.dnsPlan.PlainGochan(ctx), task, emit)
+			case TaskDnsDoh:
+				collectDnsProviders(ctx, plan.dnsPlan.DohGochan(ctx), task, emit)
+			case TaskWebhost:
+				collectWebhost(ctx, task, plan.webhost[task.Index].Targets, emit)
+			}
+		})
+	}
+	wg.Wait()
+	return ctx.Err()
+}
+
+func (t PlannedTask) progress(kind EventKind, state State) Progress {
+	return Progress{Kind: kind, Task: t.Task, Index: t.Index, Section: t.Section, State: state}
+}
+
+// Cancellation must not turn channel closure into a completed step,
+// while still letting non-nil partial results merge into the report.
+func (t PlannedTask) readyUpdate(ctx context.Context, state State, result *ReportDto) Update {
+	if ctx.Err() != nil {
+		return Update{Progress: Progress{Task: t.Task, Index: t.Index, Section: t.Section}, Result: result}
+	}
+	return Update{Progress: t.progress(EventTaskReady, state), Result: result}
+}
+
+func collectDnsSystem(ctx context.Context, out <-chan dns.ProviderResult, task PlannedTask, emit func(Update)) {
+	var result *dns.ProviderResult
+	for v := range out {
+		result = &v
+	}
+	if ctx.Err() != nil && result == nil {
+		return
+	}
+	var err error
+	var statuses []StatusDto
+	timedOut := false
+	if result == nil {
+		err = incompleteDns(0, 1)
+	} else {
+		statuses = dnsProviderStatuses(*result)
+		if slices.Contains(result.Errs, inetlookup.ErrUnavailable) {
+			err = inetlookup.ErrUnavailable
 		}
+		timedOut = slices.Contains(result.Errs, dns.ErrProviderTimeout)
+	}
+	state := errorState(err)
+	if err == nil && timedOut {
+		state = StateTimeout
+	}
+	emit(task.readyUpdate(ctx, state, &ReportDto{Dns: &DnsDto{System: &DnsSystemDto{Status: checkStatus(err), Statuses: statuses}}}))
+}
 
-		var dnsLeak *DnsLeakDto
-		var dnsPlain *DnsReportDto
-		var dnsDoh *DnsReportDto
-		if slices.Contains(cfg.All.Checkers, "dns") {
-			wg.Go(func() {
-				gch := dns.LeakGochan(ctx)
-				items := []dns.LeakResult{}
-				var leakErr error
-				for v := range gch {
-					items = append(items, v)
-					if v.Err != nil {
-						leakErr = v.Err
-					}
-				}
-				val := dnsLeakDto(items)
-				dnsLeak = &val
-				sendProgress(ctx, progressCh, Progress{
-					Task: TaskDnsLeak, State: errorState(leakErr), Msg: "dns:leak ready",
-				})
-			})
-
-			wg.Go(func() {
-				items := []dns.Verdict{}
-				gch := dns.PlainGochan(ctx)
-				for v := range gch {
-					items = append(items, v)
-				}
-				val := dnsReportDto(items)
-				dnsPlain = &val
-				sendProgress(ctx, progressCh, Progress{
-					Task: TaskDnsPlain, State: dnsState(items), Msg: "dns:plain ready",
-				})
-			})
-
-			wg.Go(func() {
-				items := []dns.Verdict{}
-				gch := dns.DohGochan(ctx)
-				for v := range gch {
-					items = append(items, v)
-				}
-				val := dnsReportDto(items)
-				dnsDoh = &val
-				sendProgress(ctx, progressCh, Progress{
-					Task: TaskDnsDoh, State: dnsState(items), Msg: "dns:doh ready",
-				})
-			})
-		}
-
-		var webhostMu sync.Mutex
-		webhostSections := map[string]WebhostDto{}
-		if slices.Contains(cfg.All.Checkers, "webhost") {
-			for i, s := range cfg.Checkers.Webhost.Sections {
-				wg.Go(func() {
-					gch := webhost.Run(ctx, s.Targets)
-					for o := range gch.Out {
-						webhostMu.Lock()
-						if _, ok := webhostSections[s.Name]; !ok {
-							webhostSections[s.Name] = WebhostDto{Items: []WebhostItemDto{}}
-						}
-						curr := webhostSections[s.Name]
-						curr.Items = append(curr.Items, webhostItemDto(o))
-						webhostSections[s.Name] = curr
-						webhostMu.Unlock()
-						sendProgress(ctx, progressCh, Progress{Msg: fmt.Sprintf(`webhost[%s]: "%s" ready`, s.Name, o.Group)})
-					}
-					summary := <-gch.Summary
-					state := errorState(summary.Err)
-					if summary.FarmTimeout {
-						state = StateTimeout
-						webhostMu.Lock()
-						curr, ok := webhostSections[s.Name]
-						if !ok {
-							curr.Items = []WebhostItemDto{}
-						}
-						curr.FarmTimeout = true
-						webhostSections[s.Name] = curr
-						webhostMu.Unlock()
-					}
-					sendProgress(ctx, progressCh, Progress{
-						Task: TaskWebhost, Index: i, State: state, Msg: fmt.Sprintf("webhost[%s] ready", s.Name),
-					})
-				})
+func collectDnsLeak(ctx context.Context, out <-chan dns.LeakResult, exitCh <-chan *inetlookup.IpInfoStrings, task PlannedTask, emit func(Update)) {
+	completed := 0
+	var firstErr, persistentErr error
+	var merged []inetlookup.IpInfoStrings
+	for attempt := range out {
+		completed++
+		merged = dns.MergeLeakItems(merged, attempt.Items)
+		delta := DnsLeakDto{Items: attempt.Items}
+		if attempt.Err != nil {
+			if firstErr == nil {
+				firstErr = attempt.Err
+			}
+			if persistentErr == nil && dns.IsPersistentLeakError(attempt.Err) {
+				persistentErr = attempt.Err
+				delta.Status = checkStatus(persistentErr)
 			}
 		}
-
-		wg.Wait()
+		emit(Update{
+			Progress: Progress{Kind: EventResolver, Task: TaskDnsLeak},
+			Result:   &ReportDto{Dns: &DnsDto{Leak: &delta}},
+		})
+	}
+	if completed != task.Attempts {
 		if ctx.Err() != nil {
 			return
 		}
-		r.Whoami = whoamiResult
-		r.CidrWhitelist = cidrResult
-		r.Webhost = webhostSections
-		if dnsLeak != nil || dnsPlain != nil || dnsDoh != nil {
-			r.Dns = &DnsDto{
-				Leak:  dnsLeak,
-				Plain: dnsPlain,
-				Doh:   dnsDoh,
-			}
-		}
-
-		file, err := savePath()
-		if err != nil {
-			log.Println("fullcheck/savepath:", err)
-			sendProgress(ctx, progressCh, Progress{State: StateError, Msg: "error with the output path; enable debug and check the logs"})
+		persistentErr = incompleteDns(completed, task.Attempts)
+	}
+	statusErr := persistentErr
+	if len(merged) == 0 && statusErr == nil {
+		statusErr = firstErr
+	}
+	var exit *inetlookup.IpInfoStrings
+	if exitCh != nil && ctx.Err() == nil {
+		select {
+		case exit = <-exitCh:
+		case <-ctx.Done():
 			return
-		}
-		if err := save(file, r); err != nil {
-			log.Println("fullcheck/save:", err)
-			sendProgress(ctx, progressCh, Progress{State: StateError, Msg: "error when saving to a file; enable debug and check the logs"})
-			return
-		}
-		sendProgress(ctx, progressCh, Progress{State: StateOk, Msg: "done; saved to " + file})
-	}()
-
-	return progressCh
-
-}
-
-func dnsState(verdicts []dns.Verdict) State {
-	for _, v := range verdicts {
-		if errors.Is(v.Verdict, dns.ErrProviderTimeout) {
-			return StateTimeout
 		}
 	}
-	return StateOk
+	emit(task.readyUpdate(ctx, errorState(statusErr), &ReportDto{Dns: &DnsDto{Leak: &DnsLeakDto{
+		Status:  checkStatus(statusErr),
+		Verdict: DnsLeakVerdict(dns.AssessLeak(merged, exit)),
+	}}}))
+}
+
+func collectDnsProviders(ctx context.Context, out <-chan dns.ProviderResult, task PlannedTask, emit func(Update)) {
+	send := func(progress Progress, result *DnsReportDto) {
+		var report DnsDto
+		if task.Task == TaskDnsPlain {
+			report.Plain = result
+		} else {
+			report.Doh = result
+		}
+		emit(Update{Progress: progress, Result: &ReportDto{Dns: &report}})
+	}
+	completed, unavailable := 0, 0
+	timedOut := false
+	for v := range out {
+		completed++
+		if slices.Contains(v.Errs, inetlookup.ErrUnavailable) {
+			unavailable++
+		}
+		timedOut = timedOut || slices.Contains(v.Errs, dns.ErrProviderTimeout)
+		send(Progress{Kind: EventProvider, Task: task.Task, Subject: v.Provider}, &DnsReportDto{
+			Providers: map[string][]StatusDto{v.Provider: dnsProviderStatuses(v)},
+		})
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	var err error
+	switch expected := len(task.Providers); {
+	case completed != expected:
+		err = incompleteDns(completed, expected)
+	case unavailable > 0 && unavailable == completed:
+		err = inetlookup.ErrUnavailable
+	}
+	state := errorState(err)
+	if err == nil && timedOut {
+		state = StateTimeout
+	}
+	send(task.progress(EventTaskReady, state), &DnsReportDto{Status: checkStatus(err)})
+}
+
+func collectWebhost(ctx context.Context, task PlannedTask, targets []config.WebhostTarget, emit func(Update)) {
+	stream := webhost.Run(ctx, targets)
+	rows, discovery := stream.Out, stream.Discovered
+	found, planned := 0, 0
+	for rows != nil || discovery != nil {
+		select {
+		case host, ok := <-rows:
+			if !ok {
+				rows = nil
+				continue
+			}
+			p := task.progress(EventHost, StateRunning)
+			p.Subject = host.Group
+			emit(Update{
+				Progress: p,
+				Result: &ReportDto{Webhost: map[string]WebhostDto{
+					task.Section: {Items: []WebhostItemDto{WebhostItem(host)}},
+				}},
+			})
+		case d, ok := <-discovery:
+			if ok {
+				found, planned = d.Found, d.Planned
+			} else {
+				discovery = nil
+			}
+			emit(Update{
+				Progress:      task.progress(EventDiscovery, StateRunning),
+				HostDiscovery: &HostDiscovery{Found: found, Planned: planned, Done: !ok && ctx.Err() == nil},
+			})
+		}
+	}
+	summary := <-stream.Summary
+	if ctx.Err() != nil && !summary.FarmTimeout {
+		return
+	}
+	state := errorState(summary.Err)
+	if summary.FarmTimeout {
+		state = StateTimeout
+	}
+	group := WebhostDto{FarmTimeout: summary.FarmTimeout}
+	if summary.Err != nil {
+		log.Printf("fullcheck: webhost[%s]: %v", task.Section, summary.Err)
+		issue := checkStatus(summary.Err)
+		group.Status = &issue
+	}
+	emit(task.readyUpdate(ctx, state, &ReportDto{Webhost: map[string]WebhostDto{task.Section: group}}))
+}
+
+func incompleteDns(completed, expected int) error {
+	return fmt.Errorf("%w (%d of %d finished)", dns.ErrProbesIncomplete, completed, expected)
 }
 
 func errorState(err error) State {
@@ -220,23 +321,4 @@ func errorState(err error) State {
 		return StateTimeout
 	}
 	return StateError
-}
-
-func sendProgress(ctx context.Context, ch chan<- Progress, p Progress) {
-	if p.Task != TaskNone || p.State != StateRunning {
-		select {
-		case ch <- p:
-		case <-ctx.Done():
-			return
-		}
-	} else {
-		select {
-		case ch <- p:
-		default:
-			return
-		}
-	}
-	if config.Get().Debug {
-		log.Println(p)
-	}
 }

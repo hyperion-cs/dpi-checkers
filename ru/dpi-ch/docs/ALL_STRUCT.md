@@ -5,5 +5,5 @@ Here the structure of the output file in ALL mode is described using the yaml fo
 
 ```yaml
 # in development;
-# for now, see FullCheckDto at /ru/dpi-ch/checkers/fullcheck.go — this is the structure currently in use.
+# for now, see ReportDto at /ru/dpi-ch/checkers/fullcheck/report.go — this is the structure currently in use.
 ```
