@@ -19,8 +19,8 @@ Extremely flexible configuration. Written in golang, builds are [available](http
 
   It can also be used for detecting subnets from a CIDR whitelist, and much more.
 - **DNS** checks if a censor is spoofing dns responses, hijacking servers, DoH blocking, etc; aka _dns checker_;
-- Modern TUI (aka CLI) with flexible parallel workers;
-- Export results to a file (json or yaml);
+- Modern TUI (+ retro WEB-UI ⚡️) with flexible parallel workers;
+- Export/import results to/from a file (json or yaml);
 - Automatic utility update from Github releases;
 - Some killer features.
 
@@ -132,6 +132,18 @@ The default configuration already includes default filter options for popular we
 Run `dpich --ui=web` to start the web interface.
 
 Web mode prints URLs based on the network interfaces it detects at startup. The list is a hint and may omit reachable addresses or include addresses unavailable from your device.
+
+<details>
+<summary>👀 Web UI screenshots (win98-style)</summary>
+  <p align="center">
+    <img src="/static/images/dpich_webui/1.png" alt="WebUI 1" width="48%">
+    <img src="/static/images/dpich_webui/2.png" alt="WebUI 2" width="48%">
+    <img src="/static/images/dpich_webui/3.png" alt="WebUI 3" width="48%">
+    <img src="/static/images/dpich_webui/4.png" alt="WebUI 4" width="48%">
+    <img src="/static/images/dpich_webui/mob1.png" alt="WebUI Mobile 1" width="48%">
+    <img src="/static/images/dpich_webui/mob2.png" alt="WebUI Mobile 2" width="48%">
+  </p>
+</details>
 
 ## Configuration
 You can view the default configuration [here](https://github.com/hyperion-cs/dpi-checkers/blob/main/ru/dpi-ch/config/default.yaml) (incl. as an example; some options are internal and are not intended to be changed by users).<br>
